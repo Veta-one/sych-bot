@@ -1163,7 +1163,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         !isDirectlyCalled,
         chatProfile, // <--- Передаём профиль чата
         externalContext,
-        directChat ? { failOnUnavailable: true } : { onFoundSources: () => { hasFoundSources = true; } }
+        directChat ? { failOnUnavailable: true } : { groupChat: ['group', 'supergroup'].includes(msg.chat.type), onFoundSources: () => { hasFoundSources = true; } }
     );
 
     console.log(`[DEBUG] 2. Ответ от AI получен! Длина: ${aiResponse ? aiResponse.length : "PUSTO"}`);

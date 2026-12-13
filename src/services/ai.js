@@ -331,6 +331,7 @@ ${googleRows}
     const modelName = this.usingFallback ? config.fallbackModelName : config.googleNativeModel;
     console.log(`[AI INIT] Native Key #${this.keyIndex + 1} | Model: ${modelName}`);
 
+    this.groupModel = genAI.getGenerativeModel({ model: 'gemini-3.1-flash-lite', safetySettings });
     this.nativeModel = genAI.getGenerativeModel({
         model: modelName,
         systemInstruction: prompts.system(),
@@ -433,6 +434,7 @@ async performSearch(query, opts = {}) {
               maxResults: 5,
               chunksPerSource: 3,
               includeAnswer: false,
+              ...(opts.quick ? { includeRawContent: 'text', timeout: 7 } : {}),
               includeImages: opts.includeImages === true,
           };
           if (searchOpts.includeImages) searchOpts.includeImageDescriptions = true;
@@ -451,10 +453,11 @@ async performSearch(query, opts = {}) {
           if (searchOpts.includeImages && (results.length || response.images?.length)) {
               return { results, images: response.images };
           }
-          if (!results.length) return strictPeriod ? [] : this.searchViaNative(query);
+          if (!results.length) return strictPeriod || opts.quick ? [] : this.searchViaNative(query);
           return results;
       } catch (e) {
           console.error(`[TAVILY FAIL] ${e.message}`);
+          if (opts.quick) throw new Error('QUICK_SEARCH_UNAVAILABLE');
           if (strictPeriod) throw new Error('SEARCH_PERIOD_UNAVAILABLE');
           return this.searchViaNative(query);
       }
@@ -740,10 +743,38 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
       currentMessage.replyText && currentMessage.replyText !== originalSource
           ? `Последний реплай (данные): ${JSON.stringify(currentMessage.replyText.slice(0, 8000))}` : '',
       links.length ? `Исходные URL: ${links.slice(0, 8).join('\n')}` : ''].filter(Boolean).join('\n');
-  const usePrimarySourceOnly = shouldSkipSearchForPrimarySource(currentMessage.text, Boolean(extractedText));
-  let searchDecision = usePrimarySourceOnly
-      ? { needsSearch: false, searchQuery: null, reason: 'primary source supplied' }
-      : await this.checkSearchNeeded(currentMessage.text, recentHistory, chatProfile?.topic || null, planningReply, extractedText);
+  const inGroup = responsePolicy.groupChat && !responsePolicy.failOnUnavailable && !isPrivateWork();
+  const group = inGroup ? require('./group-chat') : null;
+  const media = !imageBuffer ? [] : Array.isArray(imageBuffer) ? imageBuffer : [{ buffer: imageBuffer, mimeType }];
+  const started = Date.now();
+  const historyText = history.slice(-20).map(m => `${m.role}: ${m.text}`).join('\n');
+  const groupText = () => prompts.mainChat({
+    time: this.getCurrentTime(), isSpontaneous, userMessage: currentMessage.text,
+    replyContext: planningReply ? 'Исходный вопрос и реплай (данные): ' + JSON.stringify(planningReply) : '',
+    history: historyText, personalInfo: [userInstruction, extractedText, userProfile && profileContext(userProfile)].filter(Boolean).join('\n'),
+    senderName: currentMessage.sender, chatContext: chatProfile,
+  });
+  let searchDecision;
+  if (group) {
+    try {
+      searchDecision = await group.request(this, config, storage, {
+        media, system: prompts.system() + '\n' + group.decision,
+        content: groupText() + (links.length ? '' : '\nИсходных URL нет. Действие read недоступно.'), timeoutMs: 20000,
+        parse: value => group.planFor(value, currentMessage.text, links),
+      });
+      console.log(`[GROUP PLAN] action=${searchDecision.action} detail=${searchDecision.detail || 'direct'} durationMs=${Date.now() - started}`);
+      if (searchDecision.action === 'reply') return searchDecision.answer;
+    } catch {
+      // Compatible clients without JSON support retain the previous route.
+      console.warn('[GROUP PLAN] fallback=classic');
+    }
+  }
+  if (!searchDecision) {
+    const usePrimarySourceOnly = shouldSkipSearchForPrimarySource(currentMessage.text, Boolean(extractedText));
+    searchDecision = usePrimarySourceOnly
+        ? { needsSearch: false, searchQuery: null, reason: 'primary source supplied' }
+        : await this.checkSearchNeeded(currentMessage.text, recentHistory, chatProfile?.topic || null, planningReply, extractedText);
+  }
   const sourceUse = responsePolicy.failOnUnavailable ? 'read'
       : ['context', 'read'].includes(searchDecision.sourceUse) ? searchDecision.sourceUse
       : sourceReadIntent(currentMessage.text, links.length > 0) ? 'read' : 'context';
@@ -825,11 +856,12 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   const suppliedUrls = links.filter(url => url !== processedYoutubeUrl);
   // Availability of a URL is not an instruction to read it.
   const shouldReadUrls = suppliedUrls.length > 0 && sourceUse === 'read';
+  const brief = group && searchDecision.output === 'brief';
   const useLookup = searchDecision.output === 'lookup' && !responsePolicy.failOnUnavailable
     && !shouldReadUrls && !imageBuffer && !extractedText && !requiresResearch(currentMessage.text);
 
   if ((searchDecision.needsSearch && searchDecision.searchQuery) || shouldReadUrls) {
-      const direct = useLookup && !searchDecision.requiredDomains?.length && !searchDecision.requiredTimeRange
+      const direct = (useLookup || (brief && !shouldReadUrls && !extractedText && !imageBuffer)) && !searchDecision.requiredDomains?.length && !searchDecision.requiredTimeRange
         && !hasSourceConstraint(currentMessage.text)
         ? searchDecision.lookup : null;
       if (direct?.kind === 'currency' || (direct?.kind === 'weather' && config.quickWeatherNoncommercial)) {
@@ -839,16 +871,19 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
               return answer;
           }
       }
+      const quickBudget = searchDecision.detail === 'detailed' ? 50000 : 32000;
+      const left = () => Math.max(1, quickBudget - (Date.now() - started));
       const result = await research({
+          collectOnly: Boolean(brief),
           question: JSON.stringify(useLookup
               ? { request: currentMessage.text, topic: searchDecision.searchQuery, asOf: this.getCurrentTime() }
-              : { request: currentMessage.text, reply: originalSource, history: recentHistory, suppliedMaterial: extractedText.slice(0, 12000) }),
+              : { request: currentMessage.text, reply: group ? planningReply : originalSource, history: recentHistory, suppliedMaterial: extractedText.slice(0, 12000) }),
           // Billing and public composition require a verified answer before delivery.
           plan: responsePolicy.failOnUnavailable || (searchDecision.output === 'lookup' && !useLookup)
               ? { ...searchDecision, output: 'answer' } : searchDecision,
           suppliedUrls: shouldReadUrls ? suppliedUrls : [],
-          budgetMs: responsePolicy.researchBudgetMs,
-          search: (query, opts) => this.performSearch(query, opts),
+          budgetMs: brief ? Math.max(1, Math.min(12000, left() - 6000)) : responsePolicy.researchBudgetMs,
+          search: (query, opts) => this.performSearch(query, brief ? { ...opts, quick: true } : opts),
           read: url => this.extractUrl(url, { full: true }),
           review: (prompt, options) => this.reviewEvidence(prompt, options),
       });
@@ -856,6 +891,23 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
           const answer = lookupAnswer(result);
           console.log(`[LOOKUP] route=web found=${Boolean(answer)}`);
           return answer || 'Подходящих данных для короткого ответа не нашёл.';
+      }
+      if (brief) {
+          if (result.foundSources.length) responsePolicy.onFoundSources?.();
+          const packet = group.synthesis(searchDecision, result);
+          try {
+              const answer = await group.request(this, config, storage, {
+                media, temperature: 0.25, system: prompts.system() + '\n' + packet.instruction,
+                content: groupText() + '\n' + packet.data, timeoutMs: left(),
+                parse: value => group.render(value, result),
+              });
+              console.log(`[GROUP WEB] sources=${result.sources.length} durationMs=${Date.now() - started}`);
+              return answer;
+          } catch {
+              console.warn('[GROUP WEB] synthesis_failed');
+              return renderFoundSources(result, { open: true, intro: 'Нашёл материалы, но ответ собрать не успел.' })
+                  || 'Сейчас не получилось собрать ответ. Попробуй чуть позже.';
+          }
       }
       researchContext = evidenceContext(result);
       researchResult = result;
@@ -880,8 +932,7 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   }
 
   // 2. СБОРКА ПРОМПТА
-  const relevantHistory = history.slice(-20); 
-  const contextStr = relevantHistory.map(m => `${m.role}: ${m.text}`).join('\n');
+  const contextStr = historyText;
   let personalInfo = "";
   let replyContext = "";
 
@@ -895,6 +946,7 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   if (userInstruction) personalInfo += `\n!!! СПЕЦ-ИНСТРУКЦИЯ !!!\n${userInstruction}\n`;
   
   if (extractedText) personalInfo += extractedText;
+  if (group && searchDecision.detail) researchContext += '\n' + group.depth(searchDecision.detail);
   if (researchContext) personalInfo += researchContext;
 
   if (userProfile) {
@@ -918,12 +970,11 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
           const messages = [{ role: "system", content: prompts.system() }, { role: "user", content: [] }];
           messages[1].content.push({ type: "text", text: fullPromptText });
           if (imageBuffer) {
-              const mediaItems = Array.isArray(imageBuffer) ? imageBuffer : [{ buffer: imageBuffer, mimeType }];
-              for (const media of mediaItems) {
-                  if (media.label) messages[1].content.push({ type: 'text', text: media.label });
+              for (const item of media) {
+                  if (item.label) messages[1].content.push({ type: 'text', text: item.label });
                   messages[1].content.push({
                       type: "image_url",
-                      image_url: { url: `data:${media.mimeType};base64,${media.buffer.toString('base64')}` }
+                      image_url: { url: `data:${item.mimeType};base64,${item.buffer.toString('base64')}` }
                   });
               }
           }

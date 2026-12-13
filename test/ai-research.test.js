@@ -13,6 +13,7 @@ function harness(extraDependencies = {}, runtime = {}) {
   const dependencies = {
     '../utils/private-context': require('../src/utils/private-context'),
     '../utils/profile-evidence': require('../src/utils/profile-evidence'),
+    './group-chat': require('../src/services/group-chat'),
     './quick-data': { quickData: async () => '' }, '../utils/research-sources': require('../src/utils/research-sources'),
     '@google/generative-ai': {}, '../config': config, '../core/prompts': promptsModule.exports,
     axios: {}, openai: {}, '@tavily/core': {},
@@ -1027,4 +1028,206 @@ test('review deadlines abort both providers and shortened caller budgets preserv
   assert.equal(events[0].timeout, 9600);
   assert.equal(events[1].timeout, 2400);
   assert.ok(events.every(e => e.signal?.aborted));
+});
+
+function groupScenario(...responses) {
+  const h = harness();
+  const stats = { searches: [], reads: [], reviews: [], plans: 0 };
+  const old = h.ai.reviewEvidence;
+  h.ai.reviewEvidence = async (...args) => { stats.reviews.push(args[0]); return { addressesQuestion: true, ...await old(...args) }; };
+  h.ai.runLogicModel = async () => { stats.plans++; return { needsSearch: false }; };
+  h.ai.openai.chat.completions.create = async (body, options) => {
+    h.calls.push({ body, options });
+    const row = responses.shift();
+    if (row instanceof Error) throw row;
+    return { choices: [{ finish_reason: 'stop', message: { content: typeof row === 'string' ? row : JSON.stringify(row) } }] };
+  };
+  const search = h.ai.performSearch, read = h.ai.extractUrl;
+  h.ai.performSearch = async (...args) => { stats.searches.push(args); return search(...args); };
+  h.ai.extractUrl = async (...args) => { stats.reads.push(args); return read(...args); };
+  const ask = (text, context = {}, policy = {}) => h.ai.getResponse([], { text, sender: 'Тест', ...context },
+    null, undefined, '', null, false, null, '', { groupChat: true, ...policy });
+  return { ...h, stats, ask };
+}
+
+test('group conversation respects contextual jokes and negation in a single call', async () => {
+  for (const text of ['Сыч, а ты уверен, что ты сова?', 'Не ищи в интернете, придумай анекдот']) {
+    const { ask, calls, stats } = groupScenario({ action: 'reply', answer: 'По ночам да.' });
+    assert.equal(await ask(text, { replyText: 'Сова или филин?' }), 'По ночам да.');
+    assert.equal(stats.plans, 0);
+    assert.equal(stats.searches.length, 0);
+    assert.equal(calls.length, 1);
+    assert.match(JSON.stringify(calls[0].body), /Сова или филин/);
+    assert.equal(calls[0].options.maxRetries, 0);
+    assert.ok(calls[0].options.signal.aborted);
+  }
+});
+
+test('general web answers use partial search data without a claims gate or a second audit', async () => {
+  const { ask, calls, stats } = groupScenario(
+    { action: 'search', query: 'example event' },
+    { answer: 'Известно место. Дату пока не сообщили.', sourceIds: ['S1'] });
+  const result = await ask('Сыч, а что с этим мероприятием?');
+  assert.match(result, /Известно место/);
+  assert.match(result, /example.org/);
+  assert.equal(stats.searches.length, 1);
+  assert.equal(stats.reviews.length, 0);
+  assert.equal(calls.length, 2);
+});
+
+test('a follow-up can escalate to a detailed audited report and reuse both sides of the reply', async () => {
+  const { ask, calls, stats } = groupScenario(
+    { action: 'verify', query: 'countries', detail: 'detailed' }, 'Развёрнутый ответ');
+  const response = await ask('А теперь восстанови всё с самого начала.', {
+    sourceContext: { text: 'Исходная история' }, replyText: 'Мой краткий вывод',
+  });
+  assert.match(response, /Развёрнутый ответ/);
+  assert.equal(stats.searches.length, 1);
+  assert.equal(stats.reviews.length, 2);
+  assert.match(stats.reviews[1], /ПРОВЕРКА ГОТОВОГО ОТВЕТА/);
+  for (const value of ['Исходная история', 'Мой краткий вывод']) {
+    assert.ok(JSON.stringify(calls[0].body).includes(value));
+    assert.ok(stats.reviews[0].includes(value));
+  }
+  assert.match(JSON.stringify(calls[1].body), /Развёрнутый формат/);
+});
+
+test('group reads a supplied page at report length without independent fact checking', async () => {
+  const { ask, calls, ai, stats } = groupScenario({ action: 'read', detail: 'detailed' },
+    { answer: 'По словам автора, сроки сдвинулись.', sourceIds: ['S1'] });
+  ai.extractUrl = async () => 'начало ' + 'а'.repeat(8100) + ' середина ' + 'б'.repeat(8100) + ' конец';
+  const result = await ask('Подробно перескажи аргументы автора', { replyText: 'https://example.org/article' });
+  assert.match(result, /По словам автора/);
+  assert.match(result, /example.org\/article/);
+  assert.equal(stats.searches.length, 0);
+  assert.equal(stats.reviews.length, 0);
+  assert.match(calls[1].body.messages[1].content, /середина/);
+  assert.match(calls[1].body.messages[0].content, /Развёрнутый формат/);
+});
+
+test('a detailed external search or a consequential recommendation keeps the full verification chain', async () => {
+  for (const [text, detail] of [['Восстанови историю событий', 'detailed'], ['Стоит ли брать ипотеку?', 'brief']]) {
+    const { ask, stats } = groupScenario({ action: 'search', query: 'example', detail }, 'Разбор');
+    await ask(text);
+    assert.equal(stats.reviews.length, 2);
+    assert.match(stats.reviews[1], /ПРОВЕРКА ГОТОВОГО ОТВЕТА/);
+  }
+});
+
+test('group response preserves an explicit period and named domain, selecting only returned images and sources', async () => {
+  const { ask, ai, calls, stats } = groupScenario(
+    { action: 'search', query: 'new projects', period: 'week', imageIntent: 'requested' },
+    { answer: 'Вот два кадра', sourceIds: ['S1', 'fake'], imageIds: ['I1', 'I2', 'I3'] });
+  ai.performSearch = async (q, opts) => {
+    assert.equal(opts.requiredTimeRange, 'week');
+    assert.equal(opts.preferredDomains[0], 'github.com');
+    assert.equal(opts.quick, true);
+    return [
+      { url: 'https://github.com/proj/a', rawContent: 'Найденный материал', images: ['https://img.org/a','https://img.org/b'] },
+      { url: 'https://other.org/project', rawContent: 'Чужой результат', images: ['https://img.org/c'] },
+    ];
+  };
+  const out = await ask('Найди на GitHub новые проекты за неделю, покажи фотографии');
+  assert.match(out, /tg-slideshow/);
+  assert.match(out, /github.com\/proj/);
+  assert.doesNotMatch(out, /other.org|img.org\/c|fake/);
+  assert.match(calls[1].body.messages[1].content, /Найденный материал/);
+  assert.doesNotMatch(calls[1].body.messages[0].content, /Найденный материал/);
+  assert.doesNotMatch(calls[1].body.messages[1].content, /Чужой результат/);
+  assert.equal(stats.reviews.length, 0);
+});
+
+test('unavailable group search still reaches the writer, never another review or invented sources', async () => {
+  const { ask, ai, stats, calls } = groupScenario({ action: 'search', query: 'event' },
+    { answer: 'Время не нашёл. Зато могу объяснить правила.', sourceIds: ['S1'] });
+  ai.performSearch = async () => { throw Error('offline'); };
+  const out = await ask('А когда они играют? И что за игра?');
+  assert.equal(out, 'Время не нашёл. Зато могу объяснить правила.');
+  assert.equal(stats.reviews.length, 0);
+  assert.match(calls[1].body.messages[1].content, /"sources":\[\]/);
+});
+
+test('group source list remains a list, without an extra audit', async () => {
+  const { ask, stats } = groupScenario({ action: 'links', query: 'reports' }, 'Вот ссылки.');
+  const out = await ask('Только ссылки');
+  assert.match(out, /<details open>/);
+  assert.match(out, /example.org/);
+  assert.equal(stats.reads.length, 0);
+  assert.equal(stats.reviews.length, 0);
+});
+
+test('group routing never overrides strict delivery and never leaks invalid JSON on a bad plan', async () => {
+  const strict = groupScenario('Старый путь');
+  assert.equal(await strict.ask('Привет', {}, { failOnUnavailable: true }), 'Старый путь');
+  assert.equal(strict.stats.plans, 1);
+  const broken = groupScenario('{"action":"bogus"}', 'Ответ без метаданных');
+  assert.equal(await broken.ask('Привет'), 'Ответ без метаданных');
+  assert.equal(broken.stats.plans, 1);
+});
+
+test('unsupported primary JSON mode switches to native under the same deadline', async () => {
+  const { ai, ask, stats } = groupScenario(new Error('unsupported'));
+  ai.keys = ['mock'];
+  let native;
+  ai.nativeModel = { generateContent: async (req, opts) => {
+    native = { req, opts };
+    return { response: { candidates: [{ finishReason: 'STOP' }], text: () => '{"action":"reply","answer":"Слушаю."}' } };
+  } };
+  assert.equal(await ask('Ты тут?'), 'Слушаю.');
+  assert.equal(stats.plans, 0);
+  assert.equal(native.req.tools.length, 0);
+  assert.ok(native.opts.signal.aborted);
+  assert.ok(native.opts.timeout > 0 && native.opts.timeout <= 20000);
+});
+
+test('group image question retains media through lookup and synthesis without a separate classifier', async () => {
+  const { ai, stats, calls } = groupScenario({ action: 'search', query: 'building' },
+    { answer: 'Здание на фото', sourceIds: ['S1'] });
+  const result = await ai.getResponse([], { text: 'Как сейчас называется место на фото?', sender: 'Тест' },
+    Buffer.from('mock'), 'image/png', '', null, false, null, '', { groupChat: true });
+  assert.match(result, /Здание на фото/);
+  assert.equal(stats.plans, 0);
+  assert.equal(calls.length, 2);
+  for (const call of calls) assert.equal(call.body.messages[1].content[1].image_url.url, 'data:image/png;base64,bW9jaw==');
+});
+
+test('ordinary web uses one Tavily call with raw page content under a bounded timeout', async () => {
+  const { ai, ask, calls, config, stats } = groupScenario({ action: 'search', query: 'fixture' },
+    { answer: 'Встречу отменили', sourceIds: ['S1'] });
+  delete ai.performSearch;
+  let sent;
+  config.searchProvider = 'tavily';
+  ai.tavilyClient = { search: async (q, opts) => {
+    sent = opts;
+    return { results: [{ url: 'https://example.org/event', content: 'Старая программа', rawContent: 'Встречу отменили' }] };
+  } };
+  const out = await ask('Сыч, а встреча будет?');
+  assert.equal(sent.includeRawContent, 'text');
+  assert.equal(sent.timeout, 7);
+  assert.match(calls[1].body.messages[1].content, /Встречу отменили/);
+  assert.doesNotMatch(calls[1].body.messages[1].content, /Старая программа/);
+  assert.match(out, /example.org\/event/);
+  assert.equal(stats.reads.length + stats.reviews.length, 0);
+});
+
+test('group renders partial answers and a separate gap without requiring exact claims', async () => {
+  for (const answer of ['Начало в 18:30.', '']) {
+    const { ask, calls, stats } = groupScenario({ action: 'search', query: 'встреча' },
+      { answer: (answer + ' Условия входа не опубликованы.').trim(), gaps: ['правила входа'], sourceIds: ['S1'] });
+    const text = await ask('Когда начало и как войти?');
+    assert.match(text, /Условия входа не опубликованы/);
+    if (answer) assert.ok(text.startsWith(answer));
+    assert.doesNotMatch(text, /правила входа/);
+    assert.equal(stats.reviews.length, 0);
+    assert.equal(calls[1].body.temperature, 0.25);
+  }
+});
+
+test('checking a statement against one supplied document retains both reviews even with read as the tool', async () => {
+  const { ask, stats } = groupScenario({ check: true, action: 'read', detail: 'brief' }, 'Короткий вердикт');
+  const text = await ask('Это слух или всё же правда?', { replyText: 'https://example.org/countries' });
+  assert.match(text, /Короткий вердикт/);
+  assert.equal(stats.reads.length, 1);
+  assert.equal(stats.searches.length, 0);
+  assert.equal(stats.reviews.length, 2);
 });

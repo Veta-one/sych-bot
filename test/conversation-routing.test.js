@@ -1080,3 +1080,12 @@ test('mute, ban, forget and reset stop late automatic summaries', async () => {
     assert.equal(h.state.sent.some(sent => sent.content.html?.includes('TL;DR:')), false, change);
   }
 });
+
+test('group requests opt into contextual replies without enabling them for an owner DM', async () => {
+  const { state, message } = harness();
+  const routes = [];
+  state.answerResponder = policy => { routes.push(policy.groupChat); return 'Ответ'; };
+  await message({ text: 'Сыч, привет!' });
+  await message({ text: 'Сыч, привет!', chat: { id: 999, type: 'private' } });
+  assert.deepEqual(routes, [true, false]);
+});

@@ -1,3 +1,13 @@
+function isHighStakes(message) {
+  const text = String(message || '').slice(0, 8000).toLowerCase();
+  return [
+    /дозировк|побочн.{0,6} эффект|сколько.{0,25}таблет|(?:можно ли|как|когда)\s+(?:мне\s+)?(?:принимать|лечить|отменить при[её]м)|\b(?:dosage|side effects|drug interactions)\b/,
+    /законно ли|легально ли|имею ли (?:я )?право|штрафуют ли|(?:могу ли|как).{0,22}(?:расторгнуть договор|оспорить штраф)|\b(?:is it legal|legal advice)\b/,
+    /куда вложить деньги|(?:стоит ли|посоветуй|порекомендуй).{0,45}(?:акци|облигаци|крипт|биткоин|инвестиц|кредит|ипотек)|\b(?:investment advice|should i invest)\b/,
+    /безопасно ли|как безопасно|рискованно ли|\bis it safe\b/,
+  ].some(pattern => pattern.test(text));
+}
+
 function isVerificationRequest(message) {
   const text = String(message || '');
   if (/проверь.{0,40}(?:орфограф|граммат|пунктуац|арифметик|вычислен|расч[её]т|формул|код|тесты)/i.test(text)
@@ -12,13 +22,7 @@ function requiresResearch(message) {
     || /(?:проверь|проверить|подтверди|сверь).{0,45}(?:правдив|достовер|тезис|теори|гипотез|новост|утверждени|(?:факт(?:ы|ов)?|пост(?:а)?)(?!\p{L}))/u.test(text);
   if (factCheck) return true;
 
-  const highStakes = [
-    /дозировк|побочн.{0,6} эффект|сколько.{0,25}таблет|(?:можно ли|как|когда)\s+(?:мне\s+)?(?:принимать|лечить|отменить при[её]м)|\b(?:dosage|side effects|drug interactions)\b/,
-    /законно ли|легально ли|имею ли (?:я )?право|штрафуют ли|(?:могу ли|как).{0,22}(?:расторгнуть договор|оспорить штраф)|\b(?:is it legal|legal advice)\b/,
-    /куда вложить деньги|(?:стоит ли|посоветуй|порекомендуй).{0,45}(?:акци|облигаци|крипт|биткоин|инвестиц|кредит|ипотек)|\b(?:investment advice|should i invest)\b/,
-    /безопасно ли|как безопасно|рискованно ли|\bis it safe\b/,
-  ].some(pattern => pattern.test(text));
-  if (highStakes) return true;
+  if (isHighStakes(text)) return true;
 
   const local = /орфограф|граммат|пунктуац|арифметик|вычислен|формул|в (?:этом |приложенном )?(?:коде|файле|тексте|таблице)|(?:этот|мой) расч[её]т|эти (?:два |три )?числа|\b(?:my math|this code|the attached file)\b/.test(text);
   const external = /в интернете|в сети|первоисточник|(?:по|с) официальн|с актуальн|\b(?:online|on the web|official source)\b/.test(text);
@@ -101,6 +105,7 @@ function sourceReadIntent(message, hasLinks) {
 }
 
 module.exports = {
+  isHighStakes,
   sourceReadIntent,
   shouldSkipSearchForPrimarySource,
   isVerificationRequest,

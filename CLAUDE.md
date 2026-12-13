@@ -39,6 +39,12 @@ Auto-deployment triggers on push to `main` via GitHub Actions (`.github/workflow
    ```
 5. GitHub Actions автоматически деплоит на сервер — бот пересобирается для тестирования
 
+## Group conversation (1.17.0)
+
+Ordinary group and supergroup requests opt in via responsePolicy.groupChat. Strict publication, billing and hidden work retain the existing path. The first MAIN_MODEL JSON turn returns either a complete reply or an action with an independent length preference. Use the existing source context and latest reply. Avoid per-topic classifiers. The compatibility planner described below runs outside groups or on a failed decision.
+
+src/services/group-chat.js handles reply, search, read, links and verify. Search/read use collectOnly in research.js with bounded input and a single synthesis selecting source and image IDs. No separate claims review or final audit for this route. Quick synthesis shares 32 seconds from entry (50 for detailed), excluding any guarantees for video processing or provider failure. Gemini 3.1 Flash Lite backs up group JSON calls. A detailed external search is promoted to verify. Full verification still uses RESEARCH_MODEL and the existing evidence and answer checks. See test/ai-research.test.js and test/conversation-routing.test.js.
+
 ## Architecture
 
 ### Core Components

@@ -224,12 +224,12 @@ function sourceTextChars(sources) {
   return sources.reduce((sum, source) => sum + (source.pageText || '').length + (source.snippet || '').length, 0);
 }
 
-function boundedSources(sources, query) {
+function boundedSources(sources, query, suppliedLimit = PAGE_MAX_CHARS) {
   // Retain supplied pages and newly read pages ahead of unrelated snippets.
   sources = sources.length > 16 ? [...sources].sort((a, b) => Number(Boolean(b.supplied)) - Number(Boolean(a.supplied))
     || Number(b.level === 'page') - Number(a.level === 'page')).slice(0, 16) : sources;
   const sizes = sources.map(source => Math.min((source.level === 'page' ? source.pageText : source.snippet)?.length || 0,
-    source.level === 'page' ? PAGE_MAX_CHARS : SNIPPET_MAX_CHARS));
+    source.level === 'page' ? (source.supplied ? suppliedLimit : PAGE_MAX_CHARS) : SNIPPET_MAX_CHARS));
   const total = sizes.reduce((sum, size) => sum + size, 0);
   const scale = Math.min(1, SOURCE_TEXT_MAX_CHARS / Math.max(1, total));
   return sources.map((source, index) => {
@@ -394,7 +394,7 @@ function stageError(stage, error) {
 }
 
 // Dependency injection keeps provider failures, deadlines and evidence validation testable.
-async function research({ question, plan, search, read, review, suppliedUrls = [], budgetMs = RESEARCH_TIMEOUT_MS }) {
+async function research({ question, plan, search, read, review, suppliedUrls = [], budgetMs = RESEARCH_TIMEOUT_MS, collectOnly = false }) {
   const sourcesOnly = plan.output === 'sources';
   const lookupOnly = plan.output === 'lookup' && suppliedUrls.length === 0;
   const strictDomains = Array.isArray(plan.requiredDomains) && plan.requiredDomains.length > 0;
@@ -450,7 +450,7 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
   const candidates = [];
   let recoveryAttempted = false;
   const hasSuppliedPages = () => sources.some(source => source.supplied && source.level === 'page');
-  const normalDeadline = () => !sourcesOnly && hasSuppliedPages() ? deadline - recoveryReserveMs : deadline;
+  const normalDeadline = () => !collectOnly && !sourcesOnly && hasSuppliedPages() ? deadline - recoveryReserveMs : deadline;
   const bounded = (fn, ms, label, until = deadline, planningLimit = false) => {
     const left = until - Date.now();
     if (left <= 0) throw Object.assign(new Error('research deadline'), { code: planningLimit ? 'RESEARCH_PLANNING_LIMIT' : 'RESEARCH_DEADLINE' });
@@ -554,12 +554,13 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
   const supplied = requestedSources.slice(0, SUPPLIED_URL_READ_LIMIT).filter(entry => entry.status === 'pending');
   for (const entry of supplied) sources.push({ id: entry.sourceId, url: entry.url,
     title: 'Исходная ссылка пользователя', snippet: '', level: 'snippet', supplied: true, readStatus: 'unread' });
+  const suppliedLimit = collectOnly && plan.detail === 'detailed' ? 24000 : PAGE_MAX_CHARS;
   const readSupplied = async entry => {
     const source = sources.find(item => item.id === entry.sourceId);
     try {
       const page = await bounded(() => read(entry.url), 12000, 'Чтение исходной ссылки');
       if (typeof page === 'string' && page.trim()) {
-        const excerpt = pageExcerpt(page, relevance, PAGE_MAX_CHARS);
+        const excerpt = pageExcerpt(page, relevance, suppliedLimit);
         source.pageText = excerpt.text; source.truncated = excerpt.truncated; source.level = 'page';
         entry.status = 'read';
       } else entry.status = 'unavailable';
@@ -570,14 +571,14 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
   for (let offset = 0; offset < supplied.length; offset += 4) {
     await Promise.all(supplied.slice(offset, offset + 4).map(readSupplied));
   }
-  if (!sourcesOnly && sources.some(source => source.level === 'page')) {
+  if (!collectOnly && !sourcesOnly && sources.some(source => source.level === 'page')) {
     needsFreshReview = true;
     await checkSources(plan.searchQuery || relevance);
   }
   let query = plan.searchQuery;
   if (assessment.sufficient && !plan.includeImages) query = null;
   else if (assessment.followUpQuery) query = assessment.followUpQuery;
-  for (let round = 0; round < (lookupOnly ? 1 : 2) && query && Date.now() < normalDeadline(); round++) {
+  for (let round = 0; round < (collectOnly || lookupOnly ? 1 : 2) && query && Date.now() < normalDeadline(); round++) {
     let incoming;
     const imagesOnly = round === 1 && assessment.sufficient && plan.imageIntent === 'requested' && !images.size;
     try {
@@ -605,10 +606,23 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
       const rank = s => domains.some(d => typeof d === 'string' &&
         (new URL(s.url).hostname === d || new URL(s.url).hostname.endsWith(`.${d}`))) ? 0 : 1;
       incoming.sort((a, b) => rank(a) - rank(b));
-      const toRead = sourcesOnly ? [] : incoming.slice(0, lookupOnly || round ? 2 : 3);
+      // A single search can already return page bodies. Reuse those, or the
+      // labelled snippets, without another extract round for ordinary chat.
+      if (collectOnly) {
+        const pages = new Map((Array.isArray(results) ? results : [])
+          .filter(row => typeof row?.rawContent === 'string' && row.rawContent.trim())
+          .map(row => [publicUrl(row.url), row.rawContent]));
+        for (const source of incoming) {
+          if (!pages.has(source.url)) continue;
+          const excerpt = pageExcerpt(pages.get(source.url), query, PAGE_MAX_CHARS);
+          Object.assign(source, { pageText: excerpt.text, truncated: excerpt.truncated, level: 'page', readStatus: 'read' });
+          found.set(source.url, sourceMetadata(source));
+        }
+      }
+      const toRead = sourcesOnly || collectOnly ? [] : incoming.slice(0, lookupOnly || round ? 2 : 3);
       await Promise.all(toRead.map(source => readSearchPage(source, query)));
       sources.push(...incoming);
-      if (incoming.length && !sourcesOnly) needsFreshReview = true;
+      if (incoming.length && !sourcesOnly && !collectOnly) needsFreshReview = true;
     } catch (error) {
       if (imagesOnly) {
         console.log('[RESEARCH IMAGES] retry_failed');
@@ -649,7 +663,7 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
   // Candidates are only hints; the new pass must validate every quote again.
   const rejectedPartial = !assessment.sufficient && assessment.diagnostics?.proposedClaims > assessment.claims.length
     && !assessment.claims.some(claim => claim.status === 'contradicted');
-  if (!sourcesOnly && (!assessment.claims.length || needsFreshReview || rejectedPartial) && !lastReviewFailed && hasSuppliedPages() && Date.now() < deadline) {
+  if (!collectOnly && !sourcesOnly && (!assessment.claims.length || needsFreshReview || rejectedPartial) && !lastReviewFailed && hasSuppliedPages() && Date.now() < deadline) {
     recoveryAttempted = true;
     await checkSources(relevance, 'recovery');
   }
@@ -667,8 +681,8 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
     assessment.gaps.push(`Не удалось прочитать ${missing.length + omittedSourceCount} из ${uniqueSuppliedUrls.length} исходных ссылок. Причина не доказывает отсутствие страницы или проекта.`);
   }
   return { ...assessment, question, searchTopic: plan.searchQuery, checkedAt: new Date().toISOString(),
-    requestedSources, omittedSourceCount, foundSources: [...found.values()], output: sourcesOnly ? 'sources' : lookupOnly ? 'lookup' : 'analysis',
-    sources: reviewedSources.length ? reviewedSources : boundedSources(sources, relevance),
+    requestedSources, omittedSourceCount, foundSources: [...found.values()], output: sourcesOnly ? 'sources' : collectOnly ? 'brief' : lookupOnly ? 'lookup' : 'analysis',
+    sources: reviewedSources.length ? reviewedSources : boundedSources(sources, relevance, suppliedLimit),
     errors: [...new Map(errors.map(error => [`${error.stage}:${error.code}`, error])).values()],
     verificationFailed, recoveryAttempted, reviewAttempts, reviewStats,
     images: [...images.values()], imageIntent: plan.imageIntent };
@@ -739,7 +753,7 @@ ${short ? 'КОРОТКИЙ ОТВЕТ ПОСЛЕ НЕУСПЕШНОЙ ПОЛН�
 Нельзя под одним URL прятать вывод, который подтверждает другой источник. Нельзя считать страну доступа гарантией оплаты любой картой. Нельзя выдавать отсутствие подтверждения за опровержение или сокрытие.
 На вопрос «продают ли подписку» нельзя отвечать однозначно «да, продают» только по списку стран доступа: доступ к сервису и условия конкретного платного тарифа — разные факты. Если о продаже/тарифе подтверждения нет, прямо ограничь ответ подтверждённой доступностью сервиса.
 Поддержка сервиса не является юридическим заключением: убери «полностью легально/законно», если нет соответствующего правового основания. Сохраняй условия доступа, не расширяй наличие страны в списке до «никаких ограничений».
-Нельзя вводить новые факты/цифры/причины из памяти. Нельзя говорить, что проверка состоялась, если подтверждений нет. У каждого основного проверяемого вывода свой подходящий источник. Ссылки могут вести на любые сайты; URL найденного канала, статьи, проекта или загрузки может отличаться от URL страницы-источника. Не отклоняй ссылку только потому, что её адрес отсутствует в поле url у claims. Проверяй её соответствие описанному объекту по смыслу доказательств, не выдумывай адреса.
+Не приписывай участникам намерения и ошибки по одному лишь отсутствию данных в прочитанном фрагменте. Нельзя вводить новые факты/цифры/причины из памяти. Нельзя говорить, что проверка состоялась, если подтверждений нет. У каждого основного проверяемого вывода свой подходящий источник. Ссылки могут вести на любые сайты; URL найденного канала, статьи, проекта или загрузки может отличаться от URL страницы-источника. Не отклоняй ссылку только потому, что её адрес отсутствует в поле url у claims. Проверяй её соответствие описанному объекту по смыслу доказательств, не выдумывай адреса.
 Если в ответе есть «похоже на вброс», «паника на пустом месте», «либо вброс, либо сбой» или похожий вердикт без подтверждающих доказательств, это ошибка, даже со словом «похоже». Отсутствие подтверждения позволяет только сказать «пока неизвестно», но не объявить событие фейком и не свести причины к выдуманному списку.
 ${short
     ? 'Краткий ответ может быть нейтральным и частичным. Одобряй только если он полезно отвечает на исходный вопрос, точно сохраняет reported/опровержения/оговорки и не замалчивает существенное противоречие из всего набора материалов. При approved=true и addressesQuestion=true будет опубликован только исходный кандидат. Если нужны исправления, approved=false. Не переписывай текст; answer всегда пустая строка.'
