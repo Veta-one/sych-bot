@@ -19,17 +19,17 @@ function loadModule(file, dependencies, globals = {}) {
   return module.exports;
 }
 
-function loadAi({ transcript = 'Уточни адрес, пожалуйста.', summary = 'Краткий ответ.', reviewedSummary, summaryError, reviewError, rawTranscript, rawSummary, stall = false, reviewStall = false, quotaOnce = false, keys = ['test-key'], api = true, transcriptionErrors = [], transcriptionDurations = [], transcriptionStall = false, summaryDurations = [], summaryTimeoutMs } = {}) {
+function loadAi({ provider = 'google', nativeError, transcript = 'Уточни адрес, пожалуйста.', summary = 'Краткий ответ.', reviewedSummary, summaryError, reviewError, rawTranscript, rawSummary, stall = false, reviewStall = false, quotaOnce = false, keys = ['test-key'], api = true, transcriptionErrors = [], transcriptionDurations = [], transcriptionStall = false, summaryDurations = [], summaryTimeoutMs } = {}) {
   const calls = [], models = [], delays = [], exhaustedKeys = [];
   let now = 0;
-  const config = { geminiKeys: keys, googleNativeModel: 'test-voice-model', voiceFallbackModel: 'test-voice-fallback', mainModel: 'test-main-model', aiKey: api ? 'test' : '', voiceSummaryTimeoutMs: summaryTimeoutMs };
+  const config = { geminiKeys: keys, googleNativeModel: 'general-model', voiceTranscriptionProvider: provider, voicePrimaryModel: 'test-voice-model', voiceFallbackModel: 'test-voice-fallback', mainModel: 'test-main-model', aiKey: api ? 'test' : '', voiceSummaryTimeoutMs: summaryTimeoutMs };
   const prompts = loadModule('core/prompts.js', { '../config': config });
   class FakeGoogle {
     constructor(key) { this.key = key; }
     getGenerativeModel(options) {
       models.push(options);
       const field = options.generationConfig?.responseSchema?.required[0];
-      return { generateContent: async (input, requestOptions) => {
+      return { generationConfig: options.generationConfig, generateContent: async (input, requestOptions) => {
         calls.push({ field, input, requestOptions, key: this.key, model: options.model });
         if (field === 'text') {
           const index = calls.filter(call => call.field === 'text').length - 1;
@@ -40,7 +40,7 @@ function loadAi({ transcript = 'Уточни адрес, пожалуйста.',
         if (quotaOnce && calls.length === 1) throw new Error('429 quota exceeded');
         if (field === 'summary') {
           if (stall) return new Promise(() => {});
-          if (summaryError) throw summaryError;
+          if (nativeError) throw nativeError;
         }
         const body = field === 'text' ? (rawTranscript ?? JSON.stringify({ text: transcript }))
           : (rawSummary ?? JSON.stringify({ summary }));
@@ -284,6 +284,40 @@ test('a third transcription attempt can recover and quota rotation still works b
   assert.deepEqual(rotated.delays, [1000]);
 });
 
+test('network failures recover on primary and reserve without marking quota exhausted', async () => {
+  const err = new Error('fetch failed');
+  const { ai, calls, exhaustedKeys } = loadAi({ transcriptionErrors: [err, err, err, err] });
+  assert.ok((await ai.transcribeAudio(Buffer.from('audio'), 'Имя', 'audio/ogg')).text);
+  assert.equal(calls.length, 5);
+  assert.deepEqual(exhaustedKeys, []);
+});
+
+test('native summary and review replace a rate-limited writer within the remaining budget', async () => {
+  const limited = Object.assign(new Error('limited'), { status: 429 });
+  const { ai, calls } = loadAi({ summaryError: limited, summaryDurations: [3000], summary: usefulSummary });
+  assert.equal(await ai.summarizeVoiceTranscript(longTranscript), usefulSummary);
+  assert.equal(calls.length, 3);
+  for (const call of calls.slice(1)) {
+    assert.equal(call.model, 'test-voice-model');
+    assert.equal(call.requestOptions.timeout, 42000);
+    assert.equal(call.input.generationConfig.responseSchema.required[0], 'summary');
+    assert.equal(JSON.parse(call.input.contents[0].parts[0].text).transcript, longTranscript);
+  }
+  assert.equal(JSON.parse(calls[2].input.contents[0].parts[0].text).draft, usefulSummary);
+  assert.notEqual(calls[1].input.systemInstruction, calls[2].input.systemInstruction);
+  const external = loadAi({ provider: 'openrouter', summaryError: limited });
+  assert.equal(await external.ai.summarizeVoiceTranscript(longTranscript), '');
+  assert.equal(external.calls.length, 1);
+});
+
+test('a failed native review never publishes the draft', async () => {
+  const reviewError = Object.assign(new Error('overloaded'), { status: 503 });
+  const { ai, calls } = loadAi({ reviewError, nativeError: new Error('failed') });
+  assert.equal(await ai.summarizeVoiceTranscript(longTranscript), '');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].model, 'test-voice-model');
+});
+
 test('invalid audio requests are not retried', async () => {
   const { ai, calls, delays } = loadAi({ transcriptionErrors: [Object.assign(new Error('invalid audio'), { status: 400 })] });
   assert.equal(await ai.transcribeAudio(Buffer.from('audio'), 'Имя', 'audio/ogg'), null);
@@ -305,12 +339,12 @@ test('primary request timeouts preserve the reserve budget without exhausting a 
   class GoogleGenerativeAIAbortError extends Error {}
   const error = new GoogleGenerativeAIAbortError('Request aborted');
   const { ai, calls, delays, exhaustedKeys } = loadAi({
-    transcriptionErrors: [error, error], transcriptionDurations: [15000, 14000],
+    transcriptionErrors: [error], transcriptionDurations: [15000],
   });
   assert.ok((await ai.transcribeAudio(Buffer.from('audio'), 'Имя', 'audio/ogg')).text);
-  assert.deepEqual(calls.map(call => call.model), ['test-voice-model', 'test-voice-model', 'test-voice-fallback']);
-  assert.deepEqual(calls.map(call => call.requestOptions.timeout), [15000, 14000, 30000]);
-  assert.deepEqual(delays, [1000]);
+  assert.deepEqual(calls.map(call => call.model), ['test-voice-model', 'test-voice-fallback']);
+  assert.deepEqual(calls.map(call => call.requestOptions.timeout), [15000, 45000]);
+  assert.deepEqual(delays, []);
   assert.deepEqual(exhaustedKeys, []);
 });
 
@@ -344,10 +378,10 @@ test('reserve quota rotation cannot start another request after the shared deadl
 test('stalled speech recognition returns within its deadline', async () => {
   const { ai, calls, delays } = loadAi({ transcriptionStall: true });
   assert.equal(await ai.transcribeAudio(Buffer.from('audio'), 'Имя', 'audio/ogg'), null);
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls.map(call => call.model), ['test-voice-model', 'test-voice-model', 'test-voice-fallback']);
-  assert.deepEqual(calls.map(call => call.requestOptions.timeout), [15000, 14000, 30000]);
-  assert.deepEqual(delays, [1000]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map(call => call.model), ['test-voice-model', 'test-voice-fallback']);
+  assert.deepEqual(calls.map(call => call.requestOptions.timeout), [15000, 45000]);
+  assert.deepEqual(delays, []);
 });
 
 test('missing or invalid transcripts never produce invented summaries', async () => {

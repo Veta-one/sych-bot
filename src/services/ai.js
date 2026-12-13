@@ -46,6 +46,20 @@ const VOICE_AUDIO_FORMATS = new Map([
 const VOICE_PRIMARY_ATTEMPT_TIMEOUT_MS = 15000;
 const VOICE_FALLBACK_RESERVE_MS = 30000;
 const VOICE_SUMMARY_TIMEOUT_MS = 45000;
+
+function voiceFailure(error) {
+  if (error.code === 'ETIMEDOUT' || error.name === 'AbortError'
+      || error.constructor?.name === 'GoogleGenerativeAIAbortError') return 'timeout';
+  const status = Number(error.status) || Number(String(error.message).match(/\b(500|502|503|504)\b/)?.[1]);
+  if (status >= 400 && status < 600) return `HTTP ${status}`;
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(error.message)) return 'network';
+  return 'invalid_response_or_request';
+}
+
+function retryableVoiceFailure(reason) {
+  return ['network', 'HTTP 500', 'HTTP 502', 'HTTP 503', 'HTTP 504'].includes(reason);
+}
+
 const LONG_MESSAGE_SUMMARY_TIMEOUT_MS = 40000;
 const LONG_MESSAGE_MAX_SOURCE_CHARS = 40000;
 const LONG_MESSAGE_SUMMARY_MAX_CHARS = 450;
@@ -333,7 +347,8 @@ ${googleRows}
     });
 
     // Speech recognition stays neutral and separate from the summary writer.
-    const voiceModel = (systemInstruction, field, model = config.googleNativeModel) => genAI.getGenerativeModel({
+    const primary = config.voicePrimaryModel || config.googleNativeModel;
+    const voiceModel = (systemInstruction, field, model = primary) => genAI.getGenerativeModel({
         model,
         systemInstruction,
         safetySettings,
@@ -348,7 +363,9 @@ ${googleRows}
         },
     });
     this.transcriptionModel = voiceModel(prompts.voiceTranscriptionSystem(), 'text');
-    this.transcriptionFallbackModel = config.voiceFallbackModel && config.voiceFallbackModel !== config.googleNativeModel
+    this.voiceSummaryModel = config.voiceTranscriptionProvider === 'google'
+        ? voiceModel(undefined, 'summary') : null;
+    this.transcriptionFallbackModel = config.voiceFallbackModel && config.voiceFallbackModel !== primary
         ? voiceModel(prompts.voiceTranscriptionSystem(), 'text', config.voiceFallbackModel) : null;
   }
 
@@ -1328,20 +1345,21 @@ async generateFlavorText(task, result) {
               });
               return { text };
             } catch (error) {
-              const status = Number(error.status) || Number(String(error.message).match(/\b(500|502|503|504)\b/)?.[1]);
-              const timedOut = error.code === 'ETIMEDOUT' || error.name === 'AbortError'
-                  || error.constructor?.name === 'GoogleGenerativeAIAbortError';
+              const reason = voiceFailure(error);
+              const timedOut = reason === 'timeout';
               const delayMs = 1000 * (2 ** attempt);
-              if (![500, 502, 503, 504].includes(status) && !timedOut) throw error;
+              if (!retryableVoiceFailure(reason) && !timedOut) throw error;
               lastError = error;
+              // A second stalled call to the same model would waste the reserve's time.
+              if (timedOut && this.transcriptionFallbackModel) break;
               if (attempt === 2 || Date.now() + delayMs >= primaryDeadline) break;
               // A service outage does not mean the API key has exhausted its quota.
-              console.warn(`[TRANSCRIPTION RETRY] ${timedOut ? 'timeout' : `HTTP ${status}`}; попытка ${attempt + 2}/3 через ${delayMs} мс`);
+              console.warn(`[TRANSCRIPTION RETRY] ${reason}; попытка ${attempt + 2}/3 через ${delayMs} мс`);
               await new Promise(resolve => setTimeout(resolve, delayMs));
             }
           }
           if (!this.transcriptionFallbackModel || Date.now() >= deadline) throw lastError;
-          console.warn(`[TRANSCRIPTION FALLBACK] ${config.voiceFallbackModel}; осталось ${deadline - Date.now()} мс`);
+          console.warn(`[TRANSCRIPTION FALLBACK] ${voiceFailure(lastError)} -> ${config.voiceFallbackModel}; осталось ${deadline - Date.now()} мс`);
           for (let attempt = 0; attempt < 2; attempt++) {
             try {
               const text = await this.executeNativeWithRetry(async () => {
@@ -1352,15 +1370,15 @@ async generateFlavorText(task, result) {
               });
               return { text };
             } catch (error) {
-              const status = Number(error.status) || Number(String(error.message).match(/\b(500|502|503|504)\b/)?.[1]);
-              if (![500, 502, 503, 504].includes(status) || attempt === 1 || Date.now() + 1000 >= deadline) throw error;
-              console.warn(`[TRANSCRIPTION RETRY] резерв ${config.voiceFallbackModel}, HTTP ${status}; попытка 2/2 через 1000 мс`);
+              const reason = voiceFailure(error);
+              if (!retryableVoiceFailure(reason) || attempt === 1 || Date.now() + 1000 >= deadline) throw error;
+              console.warn(`[TRANSCRIPTION RETRY] резерв ${config.voiceFallbackModel}, ${reason}; попытка 2/2 через 1000 мс`);
               await new Promise(resolve => setTimeout(resolve, 1000));
             }
           }
         })(), VOICE_TRANSCRIPTION_TIMEOUT_MS, 'Расшифровка голосового');
     } catch (e) {
-        console.error(`[TRANSCRIPTION FAIL] ${e.message}`);
+        console.error(`[TRANSCRIPTION FAIL] ${voiceFailure(e)}`);
         return null;
     }
   }
@@ -1434,16 +1452,40 @@ async generateFlavorText(task, result) {
     const timeoutMs = config.voiceSummaryTimeoutMs || VOICE_SUMMARY_TIMEOUT_MS;
     const deadline = Date.now() + timeoutMs;
     try {
+      let useNative = false;
       const request = async (system, input, temperature) => {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) throw new Error('Истёк срок подготовки саммари');
-        const result = await this.openai.chat.completions.create({
-          model: config.mainModel,
-          messages: [{ role: 'system', content: system }, { role: 'user', content: input }],
-          temperature, max_tokens: 2000, response_format: { type: 'json_object' },
-        }, { timeout: remainingMs, maxRetries: 0 });
-        storage.incrementStat('smart');
-        const summary = parseVoiceJson(result.choices?.[0]?.message?.content)?.summary;
+        const remaining = () => {
+          const ms = deadline - Date.now();
+          if (ms <= 0) throw Object.assign(new Error('Summary timeout'), { code: 'ETIMEDOUT' });
+          return ms;
+        };
+        let raw;
+        if (!useNative) {
+          try {
+            const result = await this.openai.chat.completions.create({
+              model: config.mainModel,
+              messages: [{ role: 'system', content: system }, { role: 'user', content: input }],
+              temperature, max_tokens: 2000, response_format: { type: 'json_object' },
+            }, { timeout: remaining(), maxRetries: 0 });
+            storage.incrementStat('smart');
+            raw = result.choices?.[0]?.message?.content;
+          } catch (error) {
+            if (!this.voiceSummaryModel || ![429, 500, 502, 503, 504].includes(error.status)) throw error;
+            console.warn(`[VOICE SUMMARY FALLBACK] HTTP ${error.status}`);
+            useNative = true;
+          }
+        }
+        if (useNative) {
+          const timeout = remaining();
+          storage.incrementGoogleStat(this.keyIndex);
+          const result = await this.voiceSummaryModel.generateContent({
+            systemInstruction: system,
+            contents: [{ role: 'user', parts: [{ text: input }] }],
+            generationConfig: { ...this.voiceSummaryModel.generationConfig, temperature, maxOutputTokens: 2000 },
+          }, { timeout });
+          raw = result.response.text();
+        }
+        const summary = parseVoiceJson(raw)?.summary;
         if (typeof summary !== 'string') throw new Error('Некорректный формат саммари');
         return summary.trim();
       };
@@ -1459,7 +1501,7 @@ async generateFlavorText(task, result) {
       })(), timeoutMs, 'Саммари голосового');
     } catch (error) {
       // The transcript is already usable; a failed optional summary must not lose it.
-      console.error(`[VOICE SUMMARY FAIL] ${error.message}`);
+      console.error(`[VOICE SUMMARY FAIL] ${voiceFailure(error)}`);
       return '';
     }
   }

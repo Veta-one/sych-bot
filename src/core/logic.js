@@ -24,6 +24,22 @@ const {
   extractTextDocument,
   isTextDocument,
 } = require('../services/documents');
+async function downloadVoice(bot, fileId) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const link = await bot.getFileLink(fileId);
+      const response = await axios.get(link, { responseType: 'arraybuffer', timeout: 20000 });
+      return Buffer.from(response.data);
+    } catch (error) {
+      const status = Number(error.response?.status || error.response?.statusCode);
+      const temporary = status ? status >= 500 : error.name === 'AggregateError'
+        || ['ETIMEDOUT', 'ECONNABORTED', 'ECONNRESET', 'EAI_AGAIN', 'ENETUNREACH', 'EFATAL'].includes(error.code);
+      if (attempt || !temporary) throw error;
+      console.warn('[VOICE DOWNLOAD RETRY]');
+    }
+  }
+}
+
 const chatHistory = {};
 const analysisBuffers = {};
 const chatAnalysisBuffers = {}; // Буфер для анализа профиля чата
@@ -542,15 +558,15 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
    // === ОБРАБОТКА ГОЛОСОВЫХ (Voice to Text) ===
    if (msg.voice || msg.audio) {
     if (storage.isTopicMuted(chatId, threadId)) return;
-    startTyping(); 
-
+    startTyping();
+    let stage = 'download';
     try {
         const media = msg.voice || msg.audio;
         const fileId = media.file_id;
         const mimeType = msg.voice ? 'audio/ogg' : (media.mime_type || 'audio/mpeg');
-        const link = await bot.getFileLink(fileId);
-        const resp = await axios.get(link, { responseType: 'arraybuffer' });
-        const buffer = Buffer.from(resp.data);
+        const buffer = await downloadVoice(bot, fileId);
+        if (isSilenced() || isStaleProfileReply()) return;
+        stage = 'transcription';
         const userName = msg.from.first_name || "Анон";
 
         const transcription = await ai.transcribeAudio(buffer, userName, mimeType);
@@ -568,17 +584,25 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
                 // A forwarded voice or uploaded audio need not belong to its sender.
                 const speaker = msg.voice && !msg.forward_origin && !msg.forward_from && !msg.forward_sender_name
                     ? userName : '';
+                stage = 'summary';
                 transcription.summary = await ai.summarizeVoiceTranscript(transcription.text, speaker);
                 if (isSilenced()) return;
+                stage = 'delivery';
                 const voiceMessage = formatVoiceMessage(transcription);
                 await sendRich(bot, chatId, voiceMessage, replyOpts(msg, threadId));
             }
         } else {
+            stage = 'delivery';
             await sendRich(bot, chatId, { markdown: 'Не удалось расшифровать голосовое. Попробуй ещё раз или напиши текстом.' }, replyOpts(msg, threadId));
             return;
         }
     } catch (e) {
-        console.error("Ошибка голосового:", e.message);
+        // Telegram download errors can include the token-bearing URL.
+        const code = /^[A-Z_]{2,30}$/.test(e.code) ? e.code : Number(e.response?.status || e.response?.statusCode) || 'unknown';
+        console.error(`[VOICE FAIL] stage=${stage} code=${code}`);
+        if (stage === 'download' && !isSilenced() && !isStaleProfileReply()) {
+            await sendRich(bot, chatId, { markdown: 'Не удалось скачать аудио из Telegram. Попробуй отправить ещё раз.' }, replyOpts(msg, threadId));
+        }
         return;
     } finally {
         stopTyping();

@@ -575,6 +575,28 @@ test('spoken reply continues the dialog without needing the name; captions also 
   }
 });
 
+test('voice download retries a network failure once and distinguishes permanent errors', async () => {
+  const { bot, state, message } = harness();
+  let attempts = 0;
+  bot.getFileLink = async () => {
+    if (++attempts === 1) throw Object.assign(new Error('fetch failed'), { code: 'EFATAL' });
+    return 'mock://voice';
+  };
+  await message({ voice: { file_id: 'v' } });
+  assert.equal(attempts, 2);
+  assert.equal(state.sent.length, 1);
+  assert.match(state.sent[0].content.html, /VOICE CARD/);
+  bot.getFileLink = async () => {
+    attempts++;
+    throw Object.assign(new Error('private URL'), { response: { statusCode: 400 } });
+  };
+  await message({ voice: { file_id: 'v' } });
+  assert.equal(attempts, 3);
+  assert.equal(state.sent.length, 2);
+  assert.match(state.sent[1].content.markdown, /скачать аудио/);
+  assert.doesNotMatch(state.sent[1].content.markdown, /private URL/);
+});
+
 test('ordinary voice remains a transcript card, and muted voice produces no output', async () => {
   const { state, message } = harness();
   await message({ voice: { file_id: 'v' } });
