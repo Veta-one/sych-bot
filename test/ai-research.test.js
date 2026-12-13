@@ -1231,3 +1231,153 @@ test('checking a statement against one supplied document retains both reviews ev
   assert.equal(stats.searches.length, 0);
   assert.equal(stats.reviews.length, 2);
 });
+
+test('an unidentified subject gets one short clarification, even during a follow-up check', async () => {
+  for (const plan of [
+    { action: 'clarify', check: true, question: 'Какой музей и город?' },
+    { action: 'reply', reference: 'unknown', question: 'Какой музей и город?', answer: 'Начало в полдень.' },
+  ]) {
+    const { ask, calls, stats } = groupScenario(plan);
+    assert.equal(await ask('Когда начинается?', { replyText: 'Фестиваль у нас в музее' }), 'Какой музей и город?');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(stats, { searches: [], reads: [], reviews: [], plans: 0 });
+  }
+});
+
+test('missing information never displays a guessed answer as the clarification', async () => {
+  const { ask, calls } = groupScenario({ action: 'reply', reference: 'unknown', answer: 'В 12:00.' });
+  const result = await ask('А начало когда?');
+  assert.match(result, /\?/);
+  assert.doesNotMatch(result, /12:00/);
+  assert.equal(calls.length, 1);
+});
+
+test('the same follow-up uses supplied data directly or looks up missing external facts', async () => {
+  const text = 'А начало когда?';
+  const supplied = groupScenario({ action: 'reply', basis: 'provided', answer: 'В 18:30.' });
+  assert.equal(await supplied.ask(text, { replyText: 'Сбор в 18:30.' }), 'В 18:30.');
+  assert.equal(supplied.calls.length, 1);
+  const external = groupScenario(
+    { action: 'reply', basis: 'external', query: 'Забег Синий огонь', answer: 'В полдень.' },
+    { answer: 'Старт в 18:30.', sourceIds: ['S1'] });
+  const result = await external.ask(text, { replyText: 'Забег Синий огонь' });
+  assert.match(result, /18:30/);
+  assert.doesNotMatch(result, /полдень/);
+  assert.equal(external.stats.searches.length, 1);
+  assert.equal(external.stats.reviews.length, 0);
+});
+
+test('unresolved reference takes priority over a vague search query and outside review', async () => {
+  const { ask, calls, stats } = groupScenario({
+    reference: 'unknown', action: 'verify', query: 'проверить фонд', question: 'Как называется фонд?',
+  });
+  assert.equal(await ask('Им можно доверять?', { replyText: 'Мне написал какой-то фонд' }), 'Как называется фонд?');
+  assert.equal(calls.length, 1);
+  assert.equal(stats.searches.length + stats.reviews.length, 0);
+});
+
+test('group checking only a supplied source suppresses any external follow-up on weak evidence', async () => {
+  for (const action of ['read', 'verify']) {
+    const { ask, ai, stats } = groupScenario({ check: true, action, readSources: true, query: '' });
+    ai.reviewEvidence = async () => ({ addressesQuestion: true, claims: [], sufficient: false, followUpQuery: 'outside' });
+    await ask('Сверь только с этим документом', { replyText: 'https://example.org/countries' });
+    assert.equal(stats.reads.length, 1);
+    assert.equal(stats.plans, 0);
+    assert.equal(stats.searches.length, 0);
+  }
+});
+
+test('group search preserves requested publication period when the model overlooks it', async () => {
+  const { ask, stats } = groupScenario({ action: 'search', query: 'repos' }, { answer: 'Свежие проекты.' });
+  await ask('Найди на GitHub новые проекты за неделю');
+  assert.equal(stats.searches[0][1].requiredTimeRange, 'week');
+});
+
+test('group answer does not present unrelated sources when none have been selected', async () => {
+  for (const sourceIds of [[], ['S999']]) {
+    const { ask } = groupScenario({ action: 'search', query: 'unknown' },
+      { answer: 'В выдаче ничего подходящего.', sourceIds });
+    assert.equal(await ask('Что нашёл?'), 'В выдаче ничего подходящего.');
+  }
+});
+
+test('a factual gap prevents an invented direct answer but respects an explicit local task', async () => {
+  const partial = { action: 'reply', basis: 'provided', gaps: ['время'] };
+  const unknown = groupScenario({ ...partial, answer: 'В полдень.' });
+  assert.doesNotMatch(await unknown.ask('Во сколько у нас сбор?'), /полдень/);
+  const local = groupScenario({ ...partial, localOnly: true, answer: 'У клуба. Время в тексте не указано.' });
+  assert.equal(await local.ask('Только по тексту, где и когда сбор?'), 'У клуба. Время в тексте не указано.');
+  assert.equal(local.stats.searches.length, 0);
+});
+
+test('high stakes advice cannot be treated as ordinary knowledge but a joke stays local', async () => {
+  const draft = { action: 'reply', basis: 'knowledge', check: false, query: 'ипотека', answer: 'Однозначно да.' };
+  const advice = groupScenario(draft, 'Подробный разбор');
+  await advice.ask('Стоит ли брать ипотеку?');
+  assert.equal(advice.stats.reviews.length, 2);
+  const joke = groupScenario({ ...draft, basis: 'conversation', answer: 'На совятник?' });
+  assert.equal(await joke.ask('Пошути про то, стоит ли брать ипотеку'), 'На совятник?');
+  assert.equal(joke.calls.length, 1);
+});
+
+test('unavailable video keeps a source-only group request inside the supplied material', async () => {
+  const { ai } = harness({
+    './youtube': { isYouTubeUrl: () => true, selectYoutubeTranscriptMaxChars: () => 1000,
+      extractYouTubeVideoId: () => 'abcdefghijk', getYoutubeContext: async () => { throw Error('Unavailable'); } },
+  });
+  const requests = [];
+  ai.performSearch = async query => { requests.push(query); return []; };
+  ai.extractUrl = async () => null;
+  const responses = [{ action: 'read', localOnly: true }, { answer: 'Не смог открыть видео.', sourceIds: [] }];
+  ai.openai.chat.completions.create = async () => ({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift()) } }],
+  });
+  const answer = await ai.getResponse([], { text: 'Только по видео', replyText: 'https://youtu.be/abcdefghijk' },
+    null, undefined, '', null, false, null, '', { groupChat: true });
+  assert.deepEqual(requests, []);
+  assert.match(answer, /Не смог открыть видео/);
+});
+
+test('missing material with an explicit search restriction never triggers a new planner', async () => {
+  const { ask, stats } = groupScenario({ action: 'verify', localOnly: true, query: 'secret' }, 'Обычный ответ');
+  assert.match(await ask('Сверь только с приложением'), /\?/);
+  assert.equal(stats.plans, 0);
+  assert.equal(stats.searches.length, 0);
+});
+
+test('direct high stakes advice without a public query asks for context instead of falling back', async () => {
+  const { ask, calls, stats } = groupScenario({ action: 'reply', basis: 'knowledge', check: false, answer: 'Да.' }, 'Да.');
+  assert.match(await ask('Стоит ли брать ипотеку?'), /\?/);
+  assert.equal(stats.plans, 0);
+  assert.equal(calls.length, 1);
+});
+
+test('a search result for a different object can trigger clarification instead of a false match', async () => {
+  const { ask, calls, stats } = groupScenario({ action: 'search', query: 'музей' },
+    { reference: 'unknown', question: 'Какой именно музей?', answer: 'В полдень.', sourceIds: ['S1'] });
+  const result = await ask('Когда открытие?', { replyText: 'В нашем музее' });
+  assert.equal(result, 'Какой именно музей?');
+  assert.equal(calls.length, 2);
+  assert.equal(stats.reviews.length, 0);
+});
+
+test('a name assumed from search results is visibly tentative, while a known name needs no preface', async () => {
+  for (const known of [true, false]) {
+    const { ask, ai, calls } = groupScenario({ action: 'search', query: 'старт' },
+      { subject: 'Синий фонарь', answer: 'Старт в 18:30.', sourceIds: ['S1'] });
+    ai.performSearch = async () => [{ url: 'https://example.org/1', title: 'Синий фонарь', content: 'Старт в 18:30' }];
+    const out = await ask('Когда начало?', { replyText: known ? 'Фестиваль «Синий фонарь»' : 'Фестиваль у нас' });
+    if (known) assert.ok(out.startsWith('Старт'));
+    else assert.match(out, /^Если речь про «Синий фонарь»/);
+    assert.match(out, /18:30/);
+    assert.match(out, /example.org/);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('a fragment of a word in chat cannot identify the full name of a different subject', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', query: 'название' },
+    { subject: '«Мир»', answer: 'Открыт.', sourceIds: ['S1'] });
+  ai.performSearch = async () => [{ url: 'https://example.org/1', title: 'Мир', content: 'Открыт.' }];
+  assert.match(await ask('Работает?', { replyText: 'Мирный' }), /^Если речь про «Мир»,/);
+});

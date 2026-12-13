@@ -576,7 +576,8 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
     await checkSources(plan.searchQuery || relevance);
   }
   let query = plan.searchQuery;
-  if (assessment.sufficient && !plan.includeImages) query = null;
+  // A reviewer can suggest further research, but cannot expand a source-only group request.
+  if ((plan.action && plan.needsSearch === false) || (assessment.sufficient && !plan.includeImages)) query = null;
   else if (assessment.followUpQuery) query = assessment.followUpQuery;
   for (let round = 0; round < (collectOnly || lookupOnly ? 1 : 2) && query && Date.now() < normalDeadline(); round++) {
     let incoming;

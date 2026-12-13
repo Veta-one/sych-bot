@@ -759,11 +759,13 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
     try {
       searchDecision = await group.request(this, config, storage, {
         media, system: prompts.system() + '\n' + group.decision,
-        content: groupText() + (links.length ? '' : '\nИсходных URL нет. Действие read недоступно.'), timeoutMs: 20000,
+        content: groupText() + (links.length ? '' : '\nИсходных URL нет. Действие read недоступно.')
+          + '\nВерни JSON. Сначала reference. Если для ответа нужен конкретный объект, а его название, ссылка или уникальные признаки неизвестны, обязательно unknown и вопрос. Затем gaps и только потом действие.',
+        timeoutMs: 20000,
         parse: value => group.planFor(value, currentMessage.text, links),
       });
       console.log(`[GROUP PLAN] action=${searchDecision.action} detail=${searchDecision.detail || 'direct'} durationMs=${Date.now() - started}`);
-      if (searchDecision.action === 'reply') return searchDecision.answer;
+      if (['reply', 'clarify'].includes(searchDecision.action)) return searchDecision.answer;
     } catch {
       // Compatible clients without JSON support retain the previous route.
       console.warn('[GROUP PLAN] fallback=classic');
@@ -843,7 +845,8 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
       }
   }
 
-  if (youtubeFallbackQuery) {
+  // A group decision already specifies whether outside search is allowed and what to look up.
+  if (youtubeFallbackQuery && !(group && searchDecision.action)) {
       searchDecision = {
           needsSearch: true,
           searchQuery: youtubeFallbackQuery,
@@ -896,10 +899,13 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
           if (result.foundSources.length) responsePolicy.onFoundSources?.();
           const packet = group.synthesis(searchDecision, result);
           try {
+              const followUp = searchDecision.action === 'search' && planningReply && !links.length && !media.length && !extractedText;
               const answer = await group.request(this, config, storage, {
                 media, temperature: 0.25, system: prompts.system() + '\n' + packet.instruction,
-                content: groupText() + '\n' + packet.data, timeoutMs: left(),
-                parse: value => group.render(value, result),
+                content: packet.data + '\n\nИсходная переписка и вопрос пользователя:\n' + groupText()
+                  + '\nВерни JSON. Сначала subject из переписки до поиска, затем gaps и ответ. Если объект неясен, верни reference=unknown и question.',
+                timeoutMs: left(),
+                parse: value => group.render(value, result, followUp && [currentMessage.text, planningReply, historyText].join('\n')),
               });
               console.log(`[GROUP WEB] sources=${result.sources.length} durationMs=${Date.now() - started}`);
               return answer;
