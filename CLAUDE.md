@@ -39,7 +39,11 @@ Auto-deployment triggers on push to `main` via GitHub Actions (`.github/workflow
    ```
 5. GitHub Actions автоматически деплоит на сервер — бот пересобирается для тестирования
 
-## Group conversation (1.17.0)
+## Group conversation (1.17.2)
+
+The current request and the model's web field distinguish explicit search, a restriction to supplied material and ordinary conversation. When a requested search lacks a query, recover only a public query under the planning deadline. Never send the raw follow-up or history as a fallback search. Keep links-only, strict review and supplied-only decisions separate.
+
+For ordinary text web answers the primary receives up to 2100 characters per search result. After at most 8.5 seconds of writing or on primary failure, Gemini can answer from smaller excerpts of the same results. For a second failure or delay, Gemini 3.5 Flash Lite can take the same compact request. All writers share one deadline and stop after the first valid answer. No extra search or duplicate delivery. A complete failure keeps a visible status before the original source list.
 
 Ordinary group and supergroup requests opt in via responsePolicy.groupChat. Strict publication, billing and hidden work retain the existing path. The first MAIN_MODEL JSON turn returns either a complete reply or an action with an independent length preference. Use the existing source context and latest reply. Avoid per-topic classifiers. The compatibility planner described below runs outside groups or on a failed decision.
 

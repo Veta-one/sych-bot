@@ -332,6 +332,7 @@ ${googleRows}
     console.log(`[AI INIT] Native Key #${this.keyIndex + 1} | Model: ${modelName}`);
 
     this.groupModel = genAI.getGenerativeModel({ model: 'gemini-3.1-flash-lite', safetySettings });
+    this.groupBackupModel = genAI.getGenerativeModel({ model: 'gemini-3.5-flash-lite', safetySettings });
     this.nativeModel = genAI.getGenerativeModel({
         model: modelName,
         systemInstruction: prompts.system(),
@@ -756,19 +757,34 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   });
   let searchDecision;
   if (group) {
+    const directive = group.webDirective(currentMessage.text);
+    const constraint = directive === 'requested' ? '\nПопросили найти в интернете. Нужен query по теме разговора и внешний поиск. Не отвечай по памяти.'
+        : directive === 'forbidden' ? '\nПоиск вне предоставленных материалов запрещён.' : '';
     try {
       searchDecision = await group.request(this, config, storage, {
-        media, system: prompts.system() + '\n' + group.decision,
+        media, system: (directive === 'requested'
+          ? 'Сначала составь план поиска, без готового ответа. Отвечать будешь только после получения материалов. Для запроса, ограниченного файлом или без интернета, соблюдай ограничение.'
+          : prompts.system()) + '\n' + group.decision,
         content: groupText() + (links.length ? '' : '\nИсходных URL нет. Действие read недоступно.')
-          + '\nВерни JSON. Сначала reference. Если для ответа нужен конкретный объект, а его название, ссылка или уникальные признаки неизвестны, обязательно unknown и вопрос. Затем gaps и только потом действие.',
+          + '\nВерни JSON. Сначала reference. Если для ответа нужен конкретный объект, а его название, ссылка или уникальные признаки неизвестны, обязательно unknown и вопрос. Затем gaps и только потом действие.' + constraint,
         timeoutMs: 20000,
-        parse: value => group.planFor(value, currentMessage.text, links),
+        parse: value => group.planFor(value, currentMessage.text, links, directive),
       });
-      console.log(`[GROUP PLAN] action=${searchDecision.action} detail=${searchDecision.detail || 'direct'} durationMs=${Date.now() - started}`);
-      if (['reply', 'clarify'].includes(searchDecision.action)) return searchDecision.answer;
     } catch {
-      // Compatible clients without JSON support retain the previous route.
-      console.warn('[GROUP PLAN] fallback=classic');
+      if (directive === 'requested') searchDecision = { action: 'query' };
+      else if (directive === 'forbidden') return 'Не смог разобрать запрос. В интернет не ходил.';
+      else console.warn('[GROUP PLAN] fallback=classic');
+    }
+    const repair = searchDecision?.action === 'query';
+    if (repair) {
+      searchDecision = await group.recoverQuery(this, config, storage, {
+        plan: searchDecision.plan, text: currentMessage.text, links, timeoutMs: 20000 - (Date.now() - started),
+        context: { request: currentMessage.text, reply: planningReply, history: recentHistory.slice(-4000) },
+      });
+    }
+    if (searchDecision) {
+      console.log(`[GROUP PLAN] action=${searchDecision.action} detail=${searchDecision.detail || 'direct'} directive=${directive} repair=${repair} durationMs=${Date.now() - started}`);
+      if (['reply', 'clarify'].includes(searchDecision.action)) return searchDecision.answer;
     }
   }
   if (!searchDecision) {
@@ -900,19 +916,26 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
           const packet = group.synthesis(searchDecision, result);
           try {
               const followUp = searchDecision.action === 'search' && planningReply && !links.length && !media.length && !extractedText;
+              const backup = searchDecision.action === 'search' && !shouldReadUrls && !extractedText && !media.length;
               const answer = await group.request(this, config, storage, {
                 media, temperature: 0.25, system: prompts.system() + '\n' + packet.instruction,
                 content: packet.data + '\n\nИсходная переписка и вопрос пользователя:\n' + groupText()
                   + '\nВерни JSON. Сначала subject из переписки до поиска, затем gaps и ответ. Если объект неясен, верни reference=unknown и question.',
+                reserveContent: backup ? packet.compactData + '\nВопрос и переписка (данные): ' + JSON.stringify({
+                  time: this.getCurrentTime(), request: currentMessage.text, topic: searchDecision.searchQuery,
+                  source: originalSource.slice(0, 1300), reply: currentMessage.replyText?.slice(0, 1100),
+                  history: recentHistory.slice(-1500),
+                }) + '\nОтветь по сути вопроса, даже если последняя реплика только просит поискать. Если твой прошлый ответ противоречит данным, кратко исправь его. Верни JSON.' : null,
                 timeoutMs: left(),
                 parse: value => group.render(value, result, followUp && [currentMessage.text, planningReply, historyText].join('\n')),
               });
               console.log(`[GROUP WEB] sources=${result.sources.length} durationMs=${Date.now() - started}`);
               return answer;
-          } catch {
-              console.warn('[GROUP WEB] synthesis_failed');
-              return renderFoundSources(result, { open: true, intro: 'Нашёл материалы, но ответ собрать не успел.' })
-                  || 'Сейчас не получилось собрать ответ. Попробуй чуть позже.';
+          } catch (error) {
+              console.warn(`[GROUP WEB] synthesis_failed code=${group.failureCode(error)} sources=${result.sources.length} durationMs=${Date.now() - started}`);
+              const links = renderFoundSources(result, { open: true });
+              return links ? 'Материалы нашёл, но разобрать их не получилось. Вывод пока подтвердить не могу.\n\n' + links
+                  : 'Сейчас не получилось собрать ответ. Попробуй чуть позже.';
           }
       }
       researchContext = evidenceContext(result);

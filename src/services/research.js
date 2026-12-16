@@ -577,8 +577,11 @@ async function research({ question, plan, search, read, review, suppliedUrls = [
   }
   let query = plan.searchQuery;
   // A reviewer can suggest further research, but cannot expand a source-only group request.
-  if ((plan.action && plan.needsSearch === false) || (assessment.sufficient && !plan.includeImages)) query = null;
-  else if (assessment.followUpQuery) query = assessment.followUpQuery;
+  if (plan.action && plan.needsSearch === false) query = null;
+  else if (!plan.requireWeb) {
+    if (assessment.sufficient && !plan.includeImages) query = null;
+    else if (assessment.followUpQuery) query = assessment.followUpQuery;
+  }
   for (let round = 0; round < (collectOnly || lookupOnly ? 1 : 2) && query && Date.now() < normalDeadline(); round++) {
     let incoming;
     const imagesOnly = round === 1 && assessment.sufficient && plan.imageIntent === 'requested' && !images.size;

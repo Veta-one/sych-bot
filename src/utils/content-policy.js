@@ -40,6 +40,34 @@ function hasSourceConstraint(message) {
   return /(?:по (?:данным|сведениям|котировкам|версии|информации)|согласно|на сайте|according to|as reported by)\s+\S|курс[^.!?\n]{0,30}\s(?:ЦБ(?: РФ)?|Банка России)(?!\p{L})/iu.test(text);
 }
 
+// Only a request in the current turn can force web use. The broader legacy
+// verification hint also matches banter and is intentionally not used here.
+function webDirective(message) {
+  const text = String(message || '').slice(0, 8000).toLowerCase()
+    .replace(/^\s*>.*$/gm, ' ').replace(/`{3}[\s\S]*?`{3}|`[^`\n]*`|«[^»]*»|“[^”]*”|"[^"]*"/g, ' ');
+  const web = /(?:в (?:интернет[еа]?|сети|вебе|поиске|гугле|яндексе)|по (?:сети|интернету)|на сайте|онлайн|\b(?:web|online|internet)\b)/u;
+  const local = /(?:в|на|по) (?:\p{L}+ ){0,2}(?:текст|файл|документ|код|письм|таблиц|переписк|чат|истори|сообщени|скрин|фото|картинк|вложени|статье|странице)/u;
+  // A location in a description ("maps that work offline") does not
+  // restrict the search verb. Let the model resolve ambiguous clauses.
+  if (/(?:не (?:ходи|лезь) в (?:сеть|интернет)|в интернет не ходи|не в (?:интернете|сети)|только по (?:этому |этой |данному )?(?:тексту|документу|странице|ссылке)|\b(?:no web|without searching)\b)/u.test(text)) return 'forbidden';
+  const offline = /(?<!\p{L})без (?:интернета|поиска|гугла)/u.test(text);
+  const action = /(?<!\p{L})(?:(?:по|за|на|про)?гугл(?:и(?:те|ть)?|ь|ани|ануть)|поищ(?:и(?:те)?|ешь|ем)|поискать|найди(?:те)?|ищи(?:те)?|(?:по)?смотр(?:и(?:те)?|еть|ишь)|глян(?:ь|ьте|уть)|(?:пере)?провер(?:ь(?:те)?|ить|ишь)|свер(?:ь(?:те)?|ить)|заглян(?:и|уть)|search|look up)(?!\p{L})/gu;
+  let requested = false;
+  for (const match of text.matchAll(action)) {
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + match[0].length);
+    const google = match[0].includes('гугл');
+    if (!google && local.test(after)) continue;
+    if (!google && !web.test(text) && !/^поищ/u.test(match[0])) continue;
+    if (/(?<!\p{L})(?:как|умеешь|учись|слово|фраз[ау]|переведи|научись|зачем|я|сказал[аи]?|написал[аи]?|просил[аи]?|google)\s+$/u.test(before)) continue;
+    const negated = /(?<!\p{L})(?:не(?:\s+(?:надо|нужно|стоит|вздумай|просил|хочу|ничего)){0,2}|запрещаю|do not|don't)\s*$/u.test(before);
+    if ((negated && !/^\s+ли(?!\p{L})/u.test(after)) || /^\s+не (?:надо|нужно|стоит)/u.test(after)) return 'forbidden';
+    requested = true;
+  }
+  if (requested) return 'requested';
+  return offline ? 'forbidden' : 'auto';
+}
+
 function searchRequestIntent(userMessage) {
   // Only the user's bounded request is authoritative, never attached source text.
   const text = typeof userMessage === 'string' ? userMessage.slice(0, 8000).toLowerCase() : '';
@@ -106,6 +134,7 @@ function sourceReadIntent(message, hasLinks) {
 
 module.exports = {
   isHighStakes,
+  webDirective,
   sourceReadIntent,
   shouldSkipSearchForPrimarySource,
   isVerificationRequest,

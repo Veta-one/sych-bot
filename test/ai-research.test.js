@@ -888,7 +888,13 @@ function timedHarness() {
     require: name => name === '../utils/async' ? asyncBox.exports
       : name === '../utils/quotes' ? require('../src/utils/quotes') : require(name),
   });
-  const context = harness({ '../utils/async': asyncBox.exports, './research': researchBox.exports },
+  const groupBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/services/group-chat.js'), 'utf8'), {
+    module: groupBox, Date: ClockDate, AbortController, setTimeout: setTimer, clearTimeout: clearTimer, console,
+    require: name => name === '../utils/async' ? asyncBox.exports : name === './research' ? researchBox.exports
+      : require(path.join(__dirname, '../src/services', name)),
+  });
+  const context = harness({ '../utils/async': asyncBox.exports, './research': researchBox.exports, './group-chat': groupBox.exports },
     { Date: ClockDate, setTimeout: setTimer, clearTimeout: clearTimer });
   context.ai.reviewEvidence = Object.getPrototypeOf(context.ai).reviewEvidence.bind(context.ai);
   context.ai.keys = ['synthetic'];
@@ -1380,4 +1386,276 @@ test('a fragment of a word in chat cannot identify the full name of a different 
     { subject: '«Мир»', answer: 'Открыт.', sourceIds: ['S1'] });
   ai.performSearch = async () => [{ url: 'https://example.org/1', title: 'Мир', content: 'Открыт.' }];
   assert.match(await ask('Работает?', { replyText: 'Мирный' }), /^Если речь про «Мир»,/);
+});
+
+test('explicit web requests recover a public query on a mistaken direct answer and search once', async () => {
+  for (const text of ['Ну а если погуглить? А новая версия уже умеет такое?', 'Поищи в интернете свежие данные',
+    'Сыч, гугли!', 'Проверь в сети, это уже доступно?', 'Как насчёт того, чтобы посмотреть в интернете?']) {
+    const { ask, calls, stats } = groupScenario(
+      { action: 'reply', basis: 'knowledge', answer: 'Не существует.' },
+      { query: 'редактор таблиц новая версия' },
+      { answer: 'В свежем выпуске это уже есть.', sourceIds: ['S1'] });
+    const answer = await ask(text, { sourceContext: { text: 'Новый редактор таблиц' }, replyText: 'Вроде не умеет. Частная пометка.' });
+    assert.match(answer, /В свежем выпуске/);
+    assert.match(answer, /example.org/);
+    assert.equal(stats.searches.length, 1);
+    assert.equal(stats.searches[0][0], 'редактор таблиц новая версия');
+    assert.equal(stats.reviews.length + stats.plans, 0);
+    assert.match(JSON.stringify(calls[1].body.messages), /Новый редактор таблиц/);
+    assert.match(JSON.stringify(calls[2].body.messages), /Новый редактор таблиц/);
+  }
+});
+
+test('semantic web requirement with an available query needs no extra planner', async () => {
+  const { ask, calls, stats } = groupScenario(
+    { action: 'reply', web: 'requested', query: 'изменения проекта', answer: 'Не знаю.' },
+    { answer: 'Изменились условия.', sourceIds: ['S1'] });
+  assert.match(await ask('Сходи-ка за свежими данными про этот проект'), /Изменились условия/);
+  assert.equal(stats.searches.length, 1);
+  assert.equal(calls.length, 2);
+});
+
+test('web directive never treats negations, quoted instructions, past actions or jokes as a search', async () => {
+  for (const text of ['Гуглить не надо, ответь сам', 'Не ищи в интернете, просто придумай шутку',
+    'Переведи «погугли это» на испанский', 'Напиши шутку про то, как я погуглил симптомы',
+    'Ты уже гуглил?', 'Найди в этом тексте слово «гугли»', 'Ты уверен, что ты сова?', 'Без интернета. Объясни, как искать в сети.']) {
+    const { ask, calls, stats } = groupScenario({ action: 'reply', answer: 'Без поиска.' });
+    assert.equal(await ask(text, { replyText: 'Погугли, что за штука' }), 'Без поиска.');
+    assert.equal(calls.length, 1);
+    assert.equal(stats.searches.length, 0);
+  }
+});
+
+test('web directive forbidding outside search wins even if model mistakenly proposes it', async () => {
+  const { ask, stats } = groupScenario({ action: 'search', query: 'лишнее', readSources: true },
+    { answer: 'Из самой инструкции.', sourceIds: ['S1'] });
+  const result = await ask('Не гугли. Только по этой странице.', { replyText: 'https://example.org/countries' });
+  assert.match(result, /Из самой инструкции/);
+  assert.equal(stats.reads.length, 1);
+  assert.equal(stats.searches.length, 0);
+});
+
+test('explicit web repair never sends the raw conversation or a bare command if query generation fails', async () => {
+  const { ask, stats } = groupScenario({ action: 'reply', answer: 'Сам всё знаю.' }, new Error('unavailable'));
+  const out = await ask('Гугли!', { replyText: 'Личные данные' });
+  assert.equal(stats.searches.length, 0);
+  assert.equal(stats.plans, 0);
+  assert.doesNotMatch(out, /Сам всё знаю|Личные данные/);
+  assert.match(out, /уточн|поиск|искать/i);
+});
+
+test('web synthesis starts a small backup in time and aborts a hung writer under the same deadline', async () => {
+  const { ai, delay, drive, clock } = timedHarness();
+  const events = [];
+  let primary, native, searches = 0;
+  ai.openai.chat.completions.create = (body, options) => {
+    if (!events.length) {
+      events.push('plan');
+      return delay(2247, options.signal, { choices: [{ finish_reason: 'stop', message: { content:
+        JSON.stringify({ action: 'search', query: 'релиз приложения', detail: 'brief' }) } }] });
+    }
+    primary = { body, options }; events.push('primary');
+    return delay(60000, options.signal, null);
+  };
+  ai.performSearch = () => {
+    searches++;
+    return delay(2500, null, Array.from({ length: 5 }, (_, i) => ({ url: 'https://example.org/' + i,
+      rawContent: 'Релиз приложения состоялся вчера. '.repeat(400) })));
+  };
+  ai.groupModel = { generateContent: (body, options) => {
+    events.push('native'); native = { body, options, start: clock() };
+    return delay(9500, options.signal, { response: { candidates: [{ finishReason: 'STOP' }],
+      text: () => JSON.stringify({ answer: 'Релиз состоялся.', sourceIds: ['S1'] }) } });
+  } };
+  const out = await drive(ai.getResponse([], { text: 'А погуглить?', sender: 'Тест', replyText: 'Релиз приложения' },
+    null, undefined, '', null, false, null, '', { groupChat: true }));
+  assert.match(out, /Релиз состоялся/);
+  assert.match(out, /example.org/);
+  assert.deepEqual(events, ['plan', 'primary', 'native']);
+  assert.ok(primary.options.signal.aborted);
+  assert.ok(clock() <= 32000);
+  assert.equal(searches, 1);
+  const input = native.body.contents[0].parts[0].text;
+  assert.ok(input.length < 11000);
+  assert.match(input, /Релиз приложения/);
+  assert.match(input, /А погуглить/);
+  assert.ok(primary.body.messages[1].content.length < 21000);
+});
+
+test('web outage after a successful search reports the problem outside the source list and leaks no draft', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', query: 'релиз' }, new Error('ETIMEDOUT'));
+  ai.keys = ['mock'];
+  ai.groupModel = { generateContent: async () => { throw Error('ETIMEDOUT'); } };
+  const result = await ask('Когда релиз?');
+  assert.match(result, /example.org/);
+  assert.ok(result.indexOf('<details') > 15);
+  assert.doesNotMatch(result, /ETIMEDOUT|Kazakhstan is supported/);
+});
+
+test('web directive distinguishes a polite search request from company names, source limits and quoted speech', () => {
+  const { webDirective } = require('../src/utils/content-policy');
+  for (const text of ['Google представила телефон, придумай слоган', 'Как работает Google?', 'Он написал: «Погугли»',
+    'Поищи в прикреплённом файле строку', 'Поищи по этому документу', 'Поищи на скрине точку', 'Он сказал погуглить',
+    'Напиши шутку про Google Search', 'Не хочешь шутить? Просто объясни.']) {
+    assert.notEqual(webDirective(text), 'requested', text);
+  }
+  for (const text of ['Не мог бы ты погуглить?', 'А ты не можешь поискать в интернете?', 'Сыч, сам погугли',
+    'Поищи свежие данные в сети', 'Проверь по интернету', 'Посмотри в интернете, а не пересказывай себя']) {
+    assert.equal(webDirective(text), 'requested', text);
+  }
+  for (const text of ['Погуглить не нужно', 'Без поиска в интернете', 'Не гугли', 'Не нужно смотреть в интернете',
+    'Не ходи в интернет, поищи только в тексте']) assert.equal(webDirective(text), 'forbidden', text);
+});
+
+test('explicit web correction keeps links-only mode and mandatory verification intact', async () => {
+  const links = groupScenario({ action: 'links' }, { query: 'статьи' }, 'Нашёл.');
+  const result = await links.ask('Загугли и дай только ссылки');
+  assert.match(result, /<details open>/);
+  assert.equal(links.stats.searches.length, 1);
+  assert.match(links.calls[2].body.messages[0].content, /к списку ссылок/);
+  assert.equal(links.stats.reviews.length, 0);
+  const review = groupScenario({ action: 'verify', check: true }, { query: 'документы' }, 'Вывод');
+  await review.ask('Проверь в интернете достоверность заявления');
+  assert.equal(review.stats.reviews.length, 2);
+});
+
+test('web synthesis cancels the later provider, keeps a slow valid primary and runs only one search', async () => {
+  for (const [mainMs, backupMs, fail, expected] of [[1000, 1000, false, 'Основной'], [12000, 8000, false, 'Основной'],
+    [16000, 1000, true, 'Основной'], [60000, 60000, false, 'Материалы нашёл']]) {
+    const { ai, delay, drive, clock } = timedHarness();
+    let mainSignal, backupSignal, searches = 0;
+    ai.performSearch = async () => { searches++; return [{ url: 'https://example.org/a', content: 'Данные' }]; };
+    const completion = row => ({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(row) } }] });
+    ai.openai.chat.completions.create = (body, options) => {
+      if (body.temperature !== 0.25) return Promise.resolve(completion({ action: 'search', query: 'проект' }));
+      mainSignal = options.signal;
+      return delay(mainMs, options.signal, completion({ answer: 'Основной', sourceIds: ['S1'] }));
+    };
+    ai.groupModel = { generateContent: (body, options) => {
+      backupSignal = options.signal;
+      return delay(backupMs, options.signal, { response: { candidates: [{ finishReason: 'STOP' }],
+        text: () => JSON.stringify({ answer: 'Резервный', sourceIds: ['S1'] }) } }, fail);
+    } };
+    const result = await drive(ai.getResponse([], { text: 'Новости проекта?', sender: 'Тест' },
+      null, undefined, '', null, false, null, '', { groupChat: true }));
+    assert.ok(result.startsWith(expected));
+    assert.equal(searches, 1);
+    assert.ok(mainSignal.aborted);
+    if (mainMs === 1000) assert.equal(backupSignal, undefined);
+    else assert.ok(backupSignal.aborted);
+    assert.ok(clock() <= 32000);
+  }
+});
+
+test('web directive respects scope of negation and does not override restrictions from context', async () => {
+  const { webDirective } = require('../src/utils/content-policy');
+  for (const text of ['Поищи в файле, а не в интернете', 'Поищи в тексте, не в сети', 'В интернет не ходи, посмотри только в файле',
+    'Поищи в файле фразу о доступе в интернет']) {
+    assert.notEqual(webDirective(text), 'requested', text);
+  }
+  for (const text of ['Найди в сети карты, которые работают без интернета', 'А не погуглить ли нам?', 'Не погуглишь?']) {
+    assert.notEqual(webDirective(text), 'forbidden', text);
+  }
+  for (const restriction of [{ web: 'forbidden' }, { localOnly: true }]) {
+    const { ask, calls, stats } = groupScenario({ action: 'reply', basis: 'provided', answer: 'По документу.', ...restriction });
+    assert.equal(await ask('Поищи нужный абзац', { replyText: 'Вот текст для разбора.' }), 'По документу.');
+    assert.equal(calls.length, 1);
+    assert.equal(stats.searches.length, 0);
+  }
+});
+
+test('explicit web verification still searches even after a supplied article is rated sufficient', async () => {
+  const { ask, stats } = groupScenario({ action: 'verify', web: 'requested', query: 'official countries', readSources: true }, 'Проверено.');
+  await ask('Перепроверь эту статью в интернете, обязательно найди независимый источник',
+    { replyText: 'https://example.org/article' });
+  assert.equal(stats.searches.length, 1);
+  assert.ok(stats.reviews.length >= 2);
+});
+
+test('web directive prioritizes local commands even if the material mentions the internet', () => {
+  const { webDirective } = require('../src/utils/content-policy');
+  for (const text of ['Поищи в приложенном документе текст про оплату онлайн',
+    'Найди в этом файле все упоминания о том, что нельзя публиковать в интернете',
+    'Не надо ничего гуглить, придумай ответ']) {
+    assert.notEqual(webDirective(text), 'requested', text);
+  }
+  assert.equal(webDirective('Для меня погугли, пожалуйста'), 'requested');
+});
+
+test('explicit web repair rejects conversation echoes and sensitive query data', async () => {
+  const replyText = 'Личная заметка. Условный номер 000000';
+  for (const query of ['Гугли!', replyText, 'user: ' + replyText, 'контакт someone@example.org', 'проверка +7 900 000 00 01']) {
+    const { ask, stats } = groupScenario({ action: 'reply', answer: 'Знаю.' }, { query });
+    await ask('Гугли!', { replyText });
+    assert.equal(stats.searches.length, 0, query);
+  }
+});
+
+test('explicit web repair can recover the requested depth even after an incorrect reply', async () => {
+  const draft = { action: 'reply', basis: 'knowledge', answer: 'Вроде да.' };
+  const links = groupScenario(draft, { action: 'links', query: 'статьи' }, 'Нашёл.');
+  await links.ask('Загугли и дай только ссылки');
+  assert.match(links.calls[2].body.messages[0].content, /к списку ссылок/);
+  const review = groupScenario(draft, { action: 'verify', detail: 'detailed', query: 'документы' }, 'Вывод');
+  await review.ask('Проверь в интернете достоверность заявления и подготовь отчёт');
+  assert.equal(review.stats.reviews.length, 2);
+  assert.match(review.calls[2].body.messages[1].content[0].text, /Развёрнутый формат/);
+});
+
+test('explicit web repair will not publish a short login code as a search term', async () => {
+  const { ask, stats } = groupScenario({ action: 'reply', answer: 'Знаю.' }, { query: 'Мой код 739586' });
+  await ask('Гугли!', { replyText: 'Мой код 739586' });
+  assert.equal(stats.searches.length, 0);
+});
+
+test('explicit web repair allows a slow backup query within the original planning deadline', async () => {
+  const { ai, delay, drive, clock } = timedHarness();
+  let primary = 0, searches = 0;
+  ai.openai.chat.completions.create = (body, options) => {
+    const row = ++primary === 1 ? { action: 'reply', answer: 'Вымысел.' } : { answer: 'Появилось.', sourceIds: ['S1'] };
+    if (primary === 2) throw Error('unavailable');
+    return delay(1500, options.signal, { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(row) } }] });
+  };
+  ai.performSearch = async () => { searches++; return [{ url: 'https://example.org/a', content: 'Появилось' }]; };
+  ai.groupModel = { generateContent: (body, opts) => delay(7500, opts.signal, {
+    response: { candidates: [{ finishReason: 'STOP' }], text: () => JSON.stringify({ query: 'Новый редактор' }) },
+  }) };
+  const out = await drive(ai.getResponse([], { text: 'Гугли!', sender: 'Тест', replyText: 'Новый редактор' },
+    null, undefined, '', null, false, null, '', { groupChat: true }));
+  assert.match(out, /Появилось/);
+  assert.equal(searches, 1);
+  assert.ok(clock() < 20000);
+});
+
+test('web synthesis can finish with the last reserve after both earlier writers stall', async () => {
+  const { ai, delay, drive, clock } = timedHarness();
+  const events = [], signals = [];
+  let searches = 0;
+  ai.performSearch = async () => {
+    searches++;
+    return [{ url: 'https://example.org/a', content: 'Выпуск состоялся в мае.' }];
+  };
+  ai.openai.chat.completions.create = (body, options) => {
+    if (body.temperature !== 0.25) return Promise.resolve({ choices: [{ finish_reason: 'stop', message: { content:
+      JSON.stringify({ action: 'search', query: 'релиз' }) } }] });
+    events.push('main'); signals.push(options.signal);
+    return delay(60000, options.signal, null);
+  };
+  const writer = (label, ms) => ({ generateContent: (body, opts) => {
+    events.push(label); signals.push(opts.signal);
+    assert.deepEqual([...body.tools], []);
+    assert.match(body.contents[0].parts[0].text, /Выпуск состоялся/);
+    return delay(ms, opts.signal, { response: { candidates: [{ finishReason: 'STOP' }],
+      text: () => JSON.stringify({ answer: 'Свежий выпуск вышел в мае.', sourceIds: ['S1'] }) } });
+  } });
+  ai.groupModel = writer('native', 60000);
+  ai.groupBackupModel = writer('reserve', 4500);
+  const out = await drive(ai.getResponse([], { text: 'Когда релиз?', sender: 'Тест' },
+    null, undefined, '', null, false, null, '', { groupChat: true }));
+  assert.match(out, /Свежий выпуск/);
+  assert.match(out, /example.org/);
+  assert.deepEqual(events, ['main', 'native', 'reserve']);
+  assert.ok(signals.every(signal => signal.aborted));
+  assert.equal(searches, 1);
+  assert.ok(clock() <= 32000);
 });
