@@ -53,6 +53,22 @@ function loadIndex({ member = { status: 'member' }, error, requestError, knownCh
   return { bot, handlers, calls, message, options, storage };
 }
 
+test('SDK fallback drops an obsolete reply when access is resolved and never serializes the guard', async () => {
+  const f = loadIndex();
+  const { TelegramBot } = require('node-telegram-bot-api');
+  const bot = new TelegramBot('99:synthetic', { polling: false });
+  bot._request = f.bot._request;
+  const guard = Symbol.for('sych.shouldSend');
+  let current = true;
+  const pending = bot.sendMessage(-123, 'устарело', { [guard]: () => current });
+  current = false;
+  await assert.rejects(pending, { code: 'STRICT_DELIVERY_CANCELLED' });
+  assert.equal(f.calls.requests.length, 0);
+  await bot.sendMessage(-123, 'актуально', { [guard]: () => true });
+  assert.equal(f.calls.requests.length, 1);
+  assert.equal(f.calls.requests[0].args.form[guard], undefined);
+});
+
 test('CHAT_ADMIN_REQUIRED suspends group work without leaving', async () => {
   const f = loadIndex({ error: new Error('ETELEGRAM: 400 Bad Request: CHAT_ADMIN_REQUIRED') });
   await f.handlers.message(f.message());

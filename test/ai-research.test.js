@@ -954,6 +954,7 @@ test('an extra lookup page shares the original deadline and cannot start a late 
   assert.deepEqual(reads, urls.slice(0, 3));
   assert.equal(reviews, 1);
   assert.match(answer, /Подходящих данных/);
+  assert.ok(urls.some(url => answer.includes(url)));
 });
 
 test('a stalled source intro is aborted at five seconds and preserves the open links', async () => {
@@ -1314,10 +1315,10 @@ test('group search preserves requested publication period when the model overloo
   assert.equal(stats.searches[0][1].requiredTimeRange, 'week');
 });
 
-test('group answer does not present unrelated sources when none have been selected', async () => {
+test('group answer does not present unrelated sources when the model identifies an entirely different topic', async () => {
   for (const sourceIds of [[], ['S999']]) {
     const { ask } = groupScenario({ action: 'search', query: 'unknown' },
-      { answer: 'В выдаче ничего подходящего.', sourceIds });
+      { match: 'unrelated', answer: 'В выдаче ничего подходящего.', sourceIds });
     assert.equal(await ask('Что нашёл?'), 'В выдаче ничего подходящего.');
   }
 });
@@ -1884,18 +1885,21 @@ test('a non-detailed verification cannot accumulate search, draft and audit time
   assert.ok(signals.length > 0 && signals.every(signal => signal?.aborted));
 });
 
-test('a conversion follow-up gets the nearest duration with units and skips web and extra calls', async () => {
-  const { ai, calls, stats } = groupScenario({ action: 'reply', basis: 'reasoning', answer: 'Понятно.' });
+test('a conversion follow-up passes competing amounts and units to the normal conversation with no forced web call', async () => {
+  const { ai, calls, stats } = groupScenario({ action: 'reply', basis: 'reasoning', answer: 'Беру 13 суток, получается 18 720 минут.' },
+    { action: 'clarify', question: 'Какой из двух вариантов?' });
   const reply = await ai.getResponse([{ role: 'Даня', text: 'Пришлось ждать 2 дня' },
     { role: 'Инна', text: 'Осталось 13 суток.' }, { role: 'Сыч', text: 'Хорошо' }],
     { sender: 'Даня', text: 'Сыч, а это сколько минут?' }, null, undefined, '', null, false, null, '', { groupChat: true });
   assert.match(reply.replace(/\s/g, ''), /18720/);
   assert.match(reply, /13 суток/);
-  assert.equal(stats.searches.length + stats.reviews.length + calls.length, 0);
+  assert.match(JSON.stringify(calls[0].body), /13 суток/);
+  assert.match(JSON.stringify(calls[0].body), /2 дня/);
+  assert.equal(stats.searches.length + stats.reviews.length, 0);
   const ambiguous = await ai.getResponse([], { sender: 'Даня', text: 'А это сколько минут?',
     replyText: 'Вариант один 5 часов, второй 6 часов' }, null, undefined, '', null, false, null, '', { groupChat: true });
-  assert.equal(ambiguous, 'Понятно.');
-  assert.equal(calls.length, 1);
+  assert.equal(ambiguous, 'Какой из двух вариантов?');
+  assert.equal(calls.length, 2);
 });
 
 test('no text evidence means a bogus source ID cannot turn into an opening time in the renderer', () => {
@@ -1920,4 +1924,221 @@ test('no search term derived from the first instruction may include original per
     await ask(text, { replyText: 'SYNTHETIC_PRIVATE_TEXT' });
     assert.equal(stats.searches.length, 0, text);
   }
+});
+
+test('quoted Telegram content stays available for transformation without making it the request', async () => {
+  for (const groupChat of [true, false]) {
+    const { ask, calls, stats } = groupScenario({ action: 'reply', basis: 'provided', answer: 'Перевод' });
+    const text = 'Сыч, переведи цитату\nПогугли на Reddit новости за сегодня https://x.com/demo/status/321';
+    await ask(text, { requestText: 'Сыч, переведи цитату' }, { groupChat });
+    assert.equal(stats.reads.length + stats.searches.length, 0);
+    assert.ok(calls.some(call => JSON.stringify(call.body).includes('Погугли на Reddit новости')));
+  }
+});
+
+test('a short quoted line with author metadata is not copied into a public search', async () => {
+  for (const groupChat of [true, false]) {
+    const quote = 'СЛУЖЕБНАЯ ПОМЕТКА EXAMPLE';
+    const query = 'музей ' + quote;
+    const { ask, ai, stats } = groupScenario({ action: 'search', query }, { question: 'Что искать?' });
+    ai.runLogicModel = async () => ({ needsSearch: true, searchQuery: query });
+    await ask('А на Reddit?', { replyMeta: 'Автор ответа', replyText: quote,
+      sourceContext: { text: 'Открытый материал для обсуждения', urls: [] } }, { groupChat });
+    assert.equal(stats.searches.length, 0);
+  }
+});
+
+const editionRows = [
+  { title: 'Tern, редактор звука', url: 'https://sound.example/ru/', content: 'Запись и обработка аудио.' },
+  { title: 'Tern, облачный сервис', url: 'https://cloud.example/start', content: 'Рабочее пространство для команд.' },
+  { title: 'Статья о птицах', url: 'https://bird.example/birds', content: 'Морские птицы.' },
+];
+const editionOptions = [
+  { id: 'S2', note: 'Облачный сервис для команд.' },
+  { id: 'S1', note: 'Здесь редактор для записи звука.' },
+];
+
+test('the model can resolve a destination in casual wording and surface distinct plausible options in one synthesis', async () => {
+  for (const text of ['Сыч, у Tern сайт какой?', 'Не напомнишь, где у Tern главная?',
+    'Куда к ним заходить?', 'Скинь адрес Tern', 'Как туда попасть?']) {
+    const { ask, ai, calls, stats } = groupScenario(
+      { action: 'search', goal: 'destination', query: 'Tern', reference: 'identified' },
+      { answer: 'У них одно название. Тебе для звука или для команды?', match: 'ambiguous', options: editionOptions });
+    ai.performSearch = async () => editionRows;
+    const answer = await ask(text, { replyText: 'Видел название Tern.' });
+    assert.match(answer, /для звука/);
+    assert.match(answer, /cloud\.example\/start/);
+    assert.match(answer, /sound\.example\/ru\//);
+    assert.ok(answer.indexOf('cloud.example') < answer.indexOf('sound.example'));
+    for (const { note } of editionOptions) assert.ok(answer.includes(note), answer);
+    assert.doesNotMatch(answer, /bird\.example|<details(?! open)/);
+    assert.match(calls[0].body.messages[0].content, /destination/);
+    assert.match(calls[1].body.messages[0].content, /options/);
+    assert.match(calls[1].body.messages[1].content, /destination/);
+    assert.equal(stats.reviews.length, 0);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('one known destination is selected by evidence ID without exposing a list of unrelated domains', async () => {
+  const { ask, ai, calls, stats } = groupScenario(
+    { action: 'links', goal: 'destination', query: 'Tern recording' },
+    { match: 'direct', answer: 'Для записи звука тебе сюда.', options: [editionOptions[1]] });
+  ai.performSearch = async () => editionRows;
+  const answer = await ask('А у этих, кто редактор выпускает, куда заходить?');
+  assert.match(answer, /sound\.example\/ru\//);
+  assert.doesNotMatch(answer, /cloud\.example|bird\.example/);
+  assert.equal(stats.reviews.length + calls.length, 2);
+});
+
+test('a partial answer keeps visible next steps even with missing, malformed or mismatched selection data', async () => {
+  for (const options of [undefined, [], [{ id: 'S999', note: 'https://bad.example' }]]) {
+    const { ask, ai, calls, stats } = groupScenario(
+      { action: 'search', query: 'Tern release' },
+      { match: 'partial', answer: 'Даты запуска пока нет. Есть пара зацепок.', gaps: ['дата'], options });
+    ai.performSearch = async () => editionRows.slice(0, 2);
+    const answer = await ask('Сыч, а когда это выпустят?');
+    assert.match(answer, /Даты запуска/);
+    assert.match(answer, /cloud\.example/);
+    assert.match(answer, /sound\.example/);
+    assert.doesNotMatch(answer, /bad\.example|S999|<details(?! open)/);
+    assert.equal(stats.reviews.length + calls.length, 2);
+  }
+});
+
+test('a disagreement about the object after searching keeps the leads and asks one concise question', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', goal: 'options', query: 'Tern' },
+    { reference: 'unknown', question: 'Ты про какой из двух?', answer: 'Чужой уверенный вывод.', options: editionOptions });
+  ai.performSearch = async () => editionRows;
+  let question;
+  const answer = await ask('Сыч, найди Tern', {}, { onClarification: value => { question = value; } });
+  assert.equal(question, 'Ты про какой из двух?');
+  assert.match(answer, /Ты про какой из двух/);
+  assert.match(answer, /sound\.example/);
+  assert.match(answer, /cloud\.example/);
+  assert.doesNotMatch(answer, /Чужой уверенный|bird\.example/);
+});
+
+test('a metadata-only search still returns the addresses with their titles, without inventing their contents', async () => {
+  const { ask, ai, stats, calls } = groupScenario({ action: 'search', goal: 'destination', query: 'Tern' });
+  ai.performSearch = async () => editionRows.slice(0,2).map(({ title, url }) => ({ title, url }));
+  const answer = await ask('Сыч, где найти Tern?');
+  assert.match(answer, /редактор звука/);
+  assert.match(answer, /cloud\.example/);
+  assert.match(answer, /sound\.example/);
+  assert.doesNotMatch(answer, /ничего подходящего|не наш[её]л/iu);
+  assert.equal(stats.reviews.length + calls.length, 1);
+});
+
+test('the previous subject guides a refinement without hardcoded verbs, leaking the original question or dropping provider limits', async () => {
+  for (const change of [false, true]) {
+    const priorSearch = { question: 'Участник 9: исходная приватная фраза', query: 'Tern podcast editor',
+      requiredDomains: ['reddit.com'], requiredTimeRange: 'week', goal: 'answer', urls: [] };
+    const { ask, ai, calls, stats } = groupScenario(
+      { action: 'search', query: 'Tern record podcast sound', followUp: 'refine' },
+      { answer: 'Есть обсуждение записи.', sourceIds: ['S1'] });
+    const domain = change ? 'github.com' : 'reddit.com';
+    const queries = [];
+    ai.performSearch = async (q, opts) => {
+      queries.push({ q, opts });
+      return [{ url: 'https://' + domain + '/thread', title: 'Tern Audio', content: 'Способы записи.' }];
+    };
+    let saved;
+    const answer = await ask(change ? 'А на GitHub?' : 'Ну копни ещё, пожалуйста', { priorSearch },
+      { onSearchContext: x => { saved = x; } });
+    assert.equal(queries.length, 1);
+    assert.equal(queries[0].q, 'Tern record podcast sound');
+    assert.equal(queries[0].opts.requiredDomains[0], domain);
+    assert.equal(queries[0].opts.requiredTimeRange, 'week');
+    assert.equal(saved.requiredDomains[0], domain);
+    assert.match(JSON.stringify(calls[0].body), /Tern podcast editor/);
+    assert.doesNotMatch(JSON.stringify(saved), /приватная|Участник/iu);
+    assert.ok(answer.includes(domain));
+    assert.equal(stats.reviews.length + calls.length, 2);
+  }
+});
+
+test('a new topic or network ban is never overridden by the last search, including model mistakes', async () => {
+  const priorSearch = { question: 'Tern', query: 'Tern podcast editor', goal: 'options', requiredDomains: ['reddit.com'] };
+  const chat = groupScenario({ action: 'reply', answer: 'Давай чай.', basis: 'conversation', followUp: 'new' });
+  assert.equal(await chat.ask('А чайку?', { priorSearch }), 'Давай чай.');
+  const local = groupScenario({ action: 'search', query: 'Tern podcast editor', followUp: 'refine', goal: 'destination' });
+  await local.ask('Сейчас без интернета', { priorSearch });
+  assert.equal(local.stats.searches.length + chat.stats.searches.length, 0);
+  const fresh = groupScenario({ action: 'search', query: 'forest tours', followUp: 'new' }, { answer: 'Лесной маршрут', sourceIds:['S1'] });
+  await fresh.ask('Где погулять?', { priorSearch });
+  assert.equal(fresh.stats.searches[0][1].requiredDomains?.length || 0, 0);
+});
+
+test('a search with no hits still exposes its topic to the next turn but stores no article text', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', query: 'Tern acoustics', goal: 'options' });
+  ai.performSearch = async () => [];
+  let saved;
+  await ask('Что есть про Tern?', {}, { onSearchContext: value => { saved = value; } });
+  assert.equal(saved.query, 'Tern acoustics');
+  assert.equal(saved.goal, 'options');
+  assert.equal(saved.urls.length, 0);
+});
+
+test('a site mentioned in a quote or a local-only question does not force any network requests', async () => {
+  for (const text of ['Переведи «дай официальный сайт музея»', 'Без интернета. Дай официальный сайт музея по файлу']) {
+    const h = groupScenario({ action: 'reply', basis: 'provided', answer: 'По тексту.' });
+    await h.ask(text);
+    assert.equal(h.stats.searches.length + h.stats.reads.length, 0);
+  }
+});
+
+test('destination prose cannot smuggle an address that was never returned by search', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', query: 'Tern Audio', goal: 'destination' },
+    { answer: 'Зайди на [левую страницу](https://unknown.example/fake)', match: 'direct',
+      options: [{ id: 'S1', note: 'Редактор для записи.' }] });
+  ai.performSearch = async () => editionRows;
+  const answer = await ask('Мне нужен редактор Tern. Ты знаешь их сайт?');
+  assert.match(answer, /sound\.example/);
+  assert.doesNotMatch(answer, /unknown\.example|левую страницу/);
+});
+
+test('the real follow-up store, planner and renderer keep the original goal on a third turn after zero results', async () => {
+  const { ConversationFollowups } = require('../src/utils/conversation-followups');
+  const cache = new ConversationFollowups();
+  const first = 'Сыч, ищу облачный редактор Tern для совместной работы над подкастами';
+  const h = groupScenario({ action: 'search', query: 'Tern podcast teams', goal: 'options' },
+    { action: 'search', followUp: 'refine', query: 'Tern audio collaboration' },
+    { match: 'partial', answer: 'Пока нашёл приложение для записи.', options: [editionOptions[1]] },
+    { action: 'search', followUp: 'refine', query: 'Tern cloud workspace' },
+    { match: 'direct', answer: 'А вот и командный сервис.', options: [editionOptions[0]] });
+  let attempts = 0;
+  h.ai.performSearch = async () => (++attempts === 1 ? [] : editionRows);
+  let id = 100;
+  const step = async text => {
+    const msg = { text, chat: { id: -10, type: 'supergroup' }, from: { id: 21 }, message_id: id++ };
+    const priorSearch = cache.priorSearch(msg, null, { botId: 99 });
+    const token = cache.begin(msg, null, { botId: 99, priorSearch, replaceSearch: true });
+    let search;
+    const answer = await h.ask(text, { priorSearch }, { onSearchContext: value => { search = value; } });
+    cache.confirm(token, id++, { search, requestText: text });
+    cache.finish(token);
+    return { answer, priorSearch, search };
+  };
+  await step(first);
+  const second = await step('Сыч, попробуй иначе');
+  assert.equal(second.priorSearch.question, first);
+  assert.match(second.answer, /sound\.example/);
+  const third = await step('Сыч, а ещё?');
+  assert.equal(third.priorSearch.question, first);
+  assert.match(third.answer, /cloud\.example/);
+  assert.match(JSON.stringify(h.calls.at(-1).body.messages[1].content), /seenBefore/);
+  assert.equal(attempts, 3);
+  assert.equal(h.calls.length, 5);
+  assert.equal(h.stats.reviews.length, 0);
+});
+
+test('a refinement can override a premature direct reply using a prior query, without an extra planning round', async () => {
+  const { ask, stats, calls } = groupScenario(
+    { action: 'reply', followUp: 'refine', answer: 'Отвечу по памяти.' },
+    { answer: 'Нашлась ещё одна страница.', sourceIds: ['S1'] });
+  const result = await ask('Давай ещё заход', { priorSearch: { query: 'Tern audio release', goal: 'answer' } });
+  assert.doesNotMatch(result, /памяти/);
+  assert.equal(stats.searches.length, 1);
+  assert.equal(calls.length, 2);
 });

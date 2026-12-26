@@ -366,3 +366,59 @@ test('ephemeral path takes priority over strict ordinary delivery and never send
   assert.equal(t.plainCalls.length, 0);
   assert.deepEqual(t.richCalls[0].body.ephemeral_message_parameters, { receiver_user_id: 123 });
 });
+
+function ordinaryTransport(post, sendMessage, requireGroupAccess) {
+  const box = { exports: {} };
+  const logs = [];
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/utils/rich.js'), 'utf8'), {
+    module: box, console: { error: (...args) => logs.push(args) },
+    require: name => name === 'axios' ? { post } : name === '../config' ? { telegramToken: 'test' }
+      : name === './quotes' ? require('../src/utils/quotes') : {},
+  });
+  const send = (content, shouldSend) => box.exports.sendRich({ sendMessage, requireGroupAccess }, -1,
+    content, { replyTo: 4, threadId: 7, shouldSend });
+  return { send, logs };
+}
+
+test('ordinary replies re-check cancellation after awaiting access and before each fallback or text chunk', async () => {
+  for (const stage of ['entry', 'access', 'rich', 'image', 'markdown', 'chunks', 'quotes']) {
+    let current = stage !== 'entry';
+    let posts = 0, legacy = 0;
+    const t = ordinaryTransport(async () => {
+      posts++;
+      if (stage === 'rich' || stage === 'image') current = false;
+      throw new Error('RICH_MESSAGE media failed: private marker');
+    }, async () => {
+      legacy++;
+      current = false;
+      if (stage === 'markdown' && legacy === 1) throw new Error('rejected');
+      return { message_id: 23 };
+    }, async () => { if (stage === 'access') current = false; });
+    const text = 'сто '.repeat(2050);
+    const content = stage === 'image' ? { markdown: '![фото](https://example.org/a.png) Фото' }
+      : stage === 'quotes' ? { html: '<blockquote expandable>' + text + '</blockquote>' }
+        : stage === 'chunks' ? { html: text, fallback: text } : { markdown: 'Текст' };
+    const result = await t.send(content, () => current);
+    assert.equal(result.ok, false, stage);
+    assert.equal(result.cancelled, true, stage);
+    assert.equal(posts, ['entry', 'access'].includes(stage) ? 0 : 1, stage);
+    assert.equal(legacy, ['markdown', 'chunks', 'quotes'].includes(stage) ? 1 : 0, stage);
+    assert.doesNotMatch(JSON.stringify(t.logs), /private marker/);
+  }
+});
+
+test('connection loss after an ordinary Telegram send never retries the same answer blindly', async () => {
+  for (const stage of ['rich', 'legacy', 'image']) {
+    let posts = 0, legacy = 0;
+    const unknown = () => Object.assign(new Error('network'), { code: 'ECONNRESET' });
+    const { send } = ordinaryTransport(async () => {
+      posts++;
+      if (stage === 'rich' || posts === 2) throw unknown();
+      throw new Error('RICH_MESSAGE media failed');
+    }, async () => { legacy++; throw unknown(); });
+    const markdown = stage === 'image' ? '![фото](https://example.org/a.png) Фото' : 'Текст';
+    await assert.rejects(send({ markdown }, () => true), { code: 'RICH_DELIVERY_UNCONFIRMED' });
+    assert.equal(legacy, stage === 'legacy' ? 1 : 0);
+    assert.equal(posts, stage === 'image' ? 2 : 1);
+  }
+});

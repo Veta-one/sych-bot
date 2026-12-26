@@ -1,5 +1,7 @@
 const FIVE_MINUTES = 5 * 60 * 1000;
-const { turnSource, sourceUserIds, isSourceRecheck, MAX_SOURCE_CHARS } = require('./source-context');
+const { turnSource, sourceUserIds, sourceDataText, isSourceRecheck, MAX_SOURCE_CHARS } = require('./source-context');
+const { instructionText, usableQuery } = require('./content-policy');
+const { publicUrl, requiredDomainList } = require('../services/source-scope');
 const { ConversationHistory, threadOf, forwarded } = require('./conversation-state');
 const attachments = require('./attachment-context');
 
@@ -28,11 +30,36 @@ function sameRoom(a, b) {
   return a.chatId === b.chatId && a.topic === b.topic && a.businessId === b.businessId;
 }
 
+// This is an optional planning hint, never a request to search or open a URL.
+// Only keep the public query and scope. No snippets, answers or provider objects.
+function compactSearch(value, requestText) {
+  if (!usableQuery(value?.query) || typeof requestText !== 'string' || !requestText.trim()) return undefined;
+  const domains = Array.isArray(value.requiredDomains) ? value.requiredDomains.slice(0,16) : [];
+  const urls = Array.isArray(value.urls) ? value.urls.slice(0,16) : [];
+  return {
+    question:requestText.trim().slice(0,800), query:value.query.trim(),
+    requiredDomains:requiredDomainList(domains).slice(0,8),
+    requiredTimeRange:['day','week','month','year'].includes(value.requiredTimeRange) ? value.requiredTimeRange : null,
+    urls:[...new Set(urls.map(publicUrl).filter(Boolean))].slice(0,8),
+    topic:['news','finance'].includes(value.topic) ? value.topic : 'general',
+    goal:['destination','options','links'].includes(value.goal) ? value.goal : 'answer',
+  };
+}
+
+function hasNewMaterial(msg) {
+  if (forwarded(msg) || msg.quote?.text || msg.document || msg.photo || msg.video || msg.audio
+    || msg.voice || msg.sticker || msg.animation || msg.video_note || msg.contact || msg.location || msg.poll) return true;
+  const text = msg.text || msg.caption || '';
+  const entities = msg.text ? msg.entities : msg.caption_entities;
+  return /https?:\/\//i.test(text) || (Array.isArray(entities) && entities.some(entity =>
+    ['url','text_link','blockquote','expandable_blockquote','pre','code'].includes(entity?.type)));
+}
+
 // An explicit question, greeting or unrelated upload is not a short answer.
 // Prefer silence over surprising a group that has already moved on.
 function possibleAnswer(msg, question, addressed) {
   if (msg.reply_to_message || forwarded(msg) || msg.sender_chat) return false;
-  const text = String(msg.text || msg.caption || '').trim();
+  const text = instructionText(msg).trim();
   if (text.length > 200 || /\?|https?:\/\/|^\//iu.test(text)
     || msg.entities?.some(e => e?.type === 'text_link')) return false;
   if (msg.photo || msg.document || msg.video) {
@@ -67,13 +94,21 @@ class ConversationFollowups {
     }
   }
 
-  begin(msg, threadId, { botId, inherited } = {}) {
+  begin(msg, threadId, { botId, inherited, priorSearch, replaceSearch = false } = {}) {
     this.prune();
     const identity = scope(msg, threadId);
     const sourceId = integerId(msg?.message_id);
-    const sourceText = msg?.text || msg?.caption || '';
-    if (!identity || !sourceId || msg.ephemeral_message_id !== undefined || msg.from.is_bot
-        || String(sourceText).trimStart().startsWith('/')) return null;
+    const sourceText = sourceDataText(msg);
+    if (!identity || !sourceId || msg.ephemeral_message_id !== undefined || msg.from.is_bot) return null;
+    // The follow-up can depend on a quoted participant even without an
+    // explicit reply. Keep the deletion lineage separate from prompt data.
+    const previous = priorSearch ? this.latestOwn(identity) : null;
+    const lineage = previous ? [...(previous.sourceUserIds || []), ...(previous.historyUserIds || [])] : [];
+    if (replaceSearch || hasNewMaterial(msg)) {
+      const last = this.latestOwn(identity);
+      if (last) delete last.priorSearch;
+    }
+    if (String(sourceText).trimStart().startsWith('/')) return null;
     for (const prior of this.pending) {
       if (sameRoom(prior,identity) && prior.userId === identity.userId) prior.superseded = true;
     }
@@ -91,14 +126,16 @@ class ConversationFollowups {
     const token = { ...identity, sourceId, order:++this.order, sourceText: String(sourceText).slice(0, MAX_SOURCE_CHARS),
       botId: integerId(botId), inheritedContext: inherited?.sourceContext, inheritedQuestion: inherited?.question,
       sourceContext: source.bound, turnContext: source.current, resetsSource: source.reset,
-      sourceUserIds: [...new Set([...(source.reset ? [] : inherited?.sourceUserIds || []),
+      previousQuestion: priorSearch?.question,
+      historyUserIds: source.reset ? [] : [...(inherited?.historyUserIds || [])],
+      sourceUserIds: [...new Set([...lineage, ...(source.reset ? [] : inherited?.sourceUserIds || []),
         ...(contributesSource ? [identity.userId, ...sourceUserIds(msg, botId)] : [])])],
       expires: this.now() + this.ttlMs, cancelled: false };
     this.pending.add(token);
     return token;
   }
 
-  confirm(token, botMessageId, { question } = {}) {
+  confirm(token, botMessageId, { question, search, requestText } = {}) {
     this.prune();
     const confirmedId = integerId(botMessageId);
     if (!token || token.cancelled || !this.pending.has(token) || !confirmedId) return false;
@@ -108,7 +145,14 @@ class ConversationFollowups {
     delete entry.turnContext;
     delete entry.inheritedContext;
     delete entry.inheritedQuestion;
-    delete entry.historyUserIds; // Only a pending answer depends on its full visible history.
+    delete entry.previousQuestion;
+    if (!token.superseded && !token.businessId && search) {
+      const initial = search.continued && token.previousQuestion;
+      const hint = compactSearch(search,initial || requestText);
+      if (hint) entry.priorSearch = hint;
+    }
+    // Forgetting a contributor invalidates both the published history copy
+    // and this confirmed source, including any pending question.
     if (!token.superseded && typeof question === 'string' && question.trim()) {
       entry.question = question.trim().slice(0, 500);
       entry.askUntil = this.now() + 2 * 60 * 1000;
@@ -158,14 +202,47 @@ class ConversationFollowups {
       ? room[0] : null;
   }
 
-  takeClarification(msg, threadId, addressed) {
-    this.prune();
-    const identity = scope(msg, threadId);
-    if (!identity || msg.from.is_bot || msg.ephemeral_message_id !== undefined) return null;
+  latestOwn(identity) {
     let recent;
     for (const e of this.entries.values()) {
       if (sameRoom(e,identity) && e.userId === identity.userId && (!recent || e.order > recent.order)) recent = e;
     }
+    return recent;
+  }
+
+  priorSearch(msg, threadId, { botId, ownerChat = false } = {}) {
+    this.prune();
+    const identity = scope(msg,threadId);
+    if (!identity || identity.businessId || msg.from.is_bot || msg.sender_chat || msg.ephemeral_message_id !== undefined
+      || msg.reply_to_message?.ephemeral_message_id !== undefined || hasNewMaterial(msg)) return undefined;
+    if (ownerChat ? msg.chat.type !== 'private' || identity.userId !== identity.chatId
+      : !['group','supergroup'].includes(msg.chat.type)) return undefined;
+    const text = instructionText(msg).trim();
+    if (!text || text.length > 200 || text.startsWith('/')) return undefined;
+    const latest = this.latestOwn(identity);
+    if (!latest?.priorSearch || !latest.botId || latest.botId !== integerId(botId)) return undefined;
+    if (msg.reply_to_message) {
+      const reply = integerId(msg.reply_to_message.message_id);
+      const from = integerId(msg.reply_to_message.from?.id);
+      const sameAnswer = from === latest.botId && reply === latest.botMessageId;
+      const sameQuestion = from === latest.userId && reply === latest.sourceId;
+      if (!sameAnswer && !sameQuestion) return undefined;
+    }
+    const hint = latest.priorSearch;
+    return { ...hint, requiredDomains:[...hint.requiredDomains], urls:[...hint.urls] };
+  }
+
+  clearSearch(userId, chatId) {
+    const matches = entry => entry.userId === String(userId) && (chatId == null || entry.chatId === String(chatId));
+    for (const entry of this.entries.values()) if (matches(entry)) delete entry.priorSearch;
+    for (const token of this.pending) if (matches(token)) token.superseded = true;
+  }
+
+  takeClarification(msg, threadId, addressed) {
+    this.prune();
+    const identity = scope(msg, threadId);
+    if (!identity || msg.from.is_bot || msg.ephemeral_message_id !== undefined) return null;
+    const recent = this.latestOwn(identity);
     if (!recent?.askUntil) return null;
     const canAnswer = recent.askUntil > this.now();
     delete recent.askUntil; // A confirmed question grants one short, adjacent turn.
@@ -181,10 +258,11 @@ class ConversationFollowups {
     if (Number(last?.attachment.messageId) > Number(attachment.messageId)) return;
     const older = previous || last;
     this.recentFiles.delete(id);
-    const priorPhoto = older && older.attachment.id !== attachment.id
-      && older.attachment.kind === 'photo' && attachment.kind === 'photo'
+    const pairable = item => ['photo','document','video'].includes(item.kind);
+    const prior = older && older.attachment.id !== attachment.id
+      && pairable(older.attachment) && pairable(attachment)
       ? { attachment:older.attachment, expires:older.expires } : null;
-    this.recentFiles.set(id,{...identity, attachment, priorPhoto, expires:this.now() + Math.min(this.ttlMs,90000)});
+    this.recentFiles.set(id,{...identity, attachment, prior, expires:this.now() + Math.min(this.ttlMs,90000)});
     while (this.recentFiles.size > this.maxEntries) this.recentFiles.delete(this.recentFiles.keys().next().value);
   }
 
@@ -200,10 +278,20 @@ class ConversationFollowups {
     return this.recentEntry(msg,threadId)?.attachment || null;
   }
 
+  getFileSource(msg, threadId) {
+    if (attachments.fileOf(msg) || !attachments.fileFollowup(instructionText(msg))) return null;
+    const last = this.recentEntry(msg,threadId);
+    if (!last) return null;
+    const source = this.latestOwn(last);
+    if (!source?.attachments?.length || !source.attachments.every(file => file.owner === last.userId)) return null;
+    return source.attachments.some(file => file.id === last.attachment.id
+      && file.messageId === last.attachment.messageId) ? source : null;
+  }
+
   selectFiles(token, msg, threadId, text, file, source, clarifying) {
     const last = this.recentEntry(msg,threadId);
     const recent = last ? [last.attachment] : [];
-    if (last?.priorPhoto?.expires > this.now()) recent.push(last.priorPhoto.attachment);
+    if (last?.prior?.expires > this.now()) recent.push(last.prior.attachment);
     if (file && token) this.recentFiles.delete(key(token,'file'));
     const selected = attachments.select({ msg, text, file, recent, source, clarifying });
     if (token && selected.files?.length) {
@@ -250,4 +338,4 @@ class ConversationFollowups {
   }
 }
 
-module.exports = { ConversationFollowups, threadOf, forwarded, attachments };
+module.exports = { ConversationFollowups, threadOf, forwarded, attachments, instructionText, sourceDataText };

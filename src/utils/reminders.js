@@ -68,7 +68,8 @@ function readZone(text, onlyTime = false) {
       names.add(known);
     } else if (afterPo && !['времени', 'utc', 'gmt'].includes(word)
       && (onlyTime || timeLabel || /^[А-ЯЁ]/.test(token[1]) || /(?:ску|бургу)$/.test(word)
-          || /\d\s+по\s+(?:времени\s+)?$/i.test(before))) {
+          || /по\s+времени\s+$/i.test(before)
+          || /\d(?:\s+час(?:а|ов)?)?(?:\s+(?:утра|утром|вечера|вечером|дня|днем|ночи|ночью))?\s*,?\s+по$/.test(normalize(before)))) {
       const start = token.index - before.match(/по\s+(?:времени\s+)?$/i)[0].length;
       const end = token.index + word.length;
       return { issue: 'zone', literal: text.slice(start, end) + (text.slice(end).match(/^\s+времени/i)?.[0] || '') };
@@ -112,7 +113,8 @@ function parseReminderTime(expression, { now = Date.now(), referenceDate = now }
   if (!Number.isFinite(new Date(Number(referenceDate)).getTime())) return { issue: 'date' };
   const offset = offsetAt(zone, Number(referenceDate));
   const withoutZone = zone?.literal ? text.replace(zone.literal, '') : text;
-  if ((withoutZone.match(/\b\d{1,2}:\d\d\b/g) || []).length > 1) return { issue: 'ambiguous' };
+  if ((withoutZone.match(/\b\d{1,2}:\d\d\b/g) || []).length > 1
+      || (withoutZone.match(/(?<![а-я])(?:в|к)\s+\d{1,2}(?![\d./])/g) || []).length > 1) return { issue: 'ambiguous' };
   const clock = withoutZone.match(/(?:^|[^\d])(\d{1,2}):(\d{2})(?!\d)/)
     || withoutZone.match(/(?:^|\s)(?:в|к|на)\s+(\d{1,2})(?:\s+(\d{2}))?(?!\d)/)
     || withoutZone.match(/^(\d{1,2})$/);
@@ -131,22 +133,25 @@ function parseReminderTime(expression, { now = Date.now(), referenceDate = now }
   const isoDate = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
   const months = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
   const namedDate = text.match(/(?:^|\s)(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+(\d{4}))?/);
+  const weekdays = [/воскресень/, /понедельник/, /вторник/, /сред[ау]/, /четверг/, /пятниц/, /суббот/];
+  const weekday = weekdays.findIndex(pattern => pattern.test(text));
+  const relative = new Set(text.match(/(?<![а-я])(?:сегодня|(?:после)?завтра)(?![а-я])/g));
+  if (weekdays.filter(pattern => pattern.test(text)).length > 1 || relative.size > 1) return { issue: 'ambiguous' };
+  const relativeShift = relative.has('послезавтра') ? 2 : relative.has('завтра') ? 1 : 0;
   if (numericDate) { day = Number(numericDate[1]); month = Number(numericDate[2]) - 1; year = Number(numericDate[3] || year); }
   else if (isoDate) { year = Number(isoDate[1]); month = Number(isoDate[2]) - 1; day = Number(isoDate[3]); }
   else if (namedDate) { day = Number(namedDate[1]); month = months.indexOf(namedDate[2]); year = Number(namedDate[3] || year); }
-  else if (/послезавтра/.test(text)) shift = 2;
-  else if (/завтра/.test(text)) shift = 1;
-  else if (!/сегодня/.test(text)) {
-    const weekdays = [/воскресень/, /понедельник/, /вторник/, /сред[ау]/, /четверг/, /пятниц/, /суббот/];
-    const weekday = weekdays.findIndex(pattern => pattern.test(text));
-    if (weekday >= 0) {
-      shift = (weekday - base.getUTCDay() + 7) % 7;
-      if (shift === 0 && /следующ/.test(text)) shift = 7;
-    }
+  else if (relative.size) shift = relativeShift;
+  else if (weekday >= 0) {
+    shift = (weekday - base.getUTCDay() + 7) % 7;
+    if (shift === 0 && /следующ/.test(text)) shift = 7;
   }
   const date = new Date(Date.UTC(year, month, day, hour, minute));
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day) return { issue: 'date' };
   const wallTime = date.getTime() + shift * DAY;
+  // All calendar clues describe the local day, which may differ from UTC.
+  if (weekday >= 0 && new Date(wallTime).getUTCDay() !== weekday) return { issue: 'date' };
+  if (relative.size && Math.floor(wallTime / DAY) !== Math.floor(base.getTime() / DAY) + relativeShift) return { issue: 'date' };
   const offsets = zone?.name ? new Set([offsetAt(zone, wallTime - DAY), offsetAt(zone, wallTime + DAY)]) : [offset];
   const possible = [...offsets].filter(value => offsetAt(zone, wallTime - value * MINUTE) === value);
   if (possible.length !== 1) return { issue: 'zone' }; // clock skipped or repeated during a DST change
@@ -200,6 +205,12 @@ function missingTimePart(source, expression) {
     const tail = full.slice(full.indexOf(quoted) + quoted.length).trimStart();
     return /^(?:и\s+)?(?:\d+\s*)?(?:минут|час|дня|дней|сутки|недел|полчаса|или |либо )/.test(tail) ? 'time' : null;
   }
+  // Check the source, too: an extractor can omit a whole alternative, or
+  // return two separate quotes without the "или" joining them.
+  if (/(?<![а-я])(?:или|либо)\s+(?:в|к)\s+\d{1,2}(?!\d)/.test(full)
+      || /(?<![а-я])(?:в|к|на)\s+\d{1,2}(?::\d\d)?(?:\s+(?:утра|вечера|дня|ночи|час(?:а|ов)?))?,?\s+(?:или|либо|и)\s+(?:(?:в|к|на)\s+)?\d{1,2}(?!\d)/.test(full)) {
+    return 'ambiguous';
+  }
   const calendar = /(?<![а-я])(?:сегодня|(?:после)?завтра|понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)(?![а-я])|\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b|\b\d{4}-\d\d-\d\d\b|\b\d{1,2} (?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: \d{4})?/g;
   const clock = /\b\d{1,2}:\d{2}\b|(?<![а-я])(?:утра|вечера|вечером|ночи|после|через|около)(?![а-я])/g;
   for (const [pattern, issue] of [[calendar, 'date'], [clock, 'time']]) {
@@ -225,6 +236,16 @@ function resolveReminderDecision(parsed, { userText, contextText = '', contextDa
   if (!source || !Array.isArray(quotes) || !quotes.length || quotes.some(q => !completeTimeQuote(source, q))) return clarification();
   const request = source.split('\nУточнение пользователя: ');
   if (parsed.timeSource === 'request' && request.length > 1) {
+    // A reply selecting one of two explicit hours resolves the old choice.
+    // Revalidate the literal quotes so an extraction of the rejected hour
+    // cannot override the user's selection or pollute the reminder text.
+    const choice = request[0].match(/(?<![а-я])(?:в|к)\s+(\d{1,2}(?::\d\d)?)\s+(?:или|либо)\s+(?:(?:в|к)\s+)?(\d{1,2}(?::\d\d)?)(?![\d:])/i);
+    const selected = request[1].trim().match(/^(?:в|к)\s+(\d{1,2}(?::\d\d)?)$/i);
+    if (request.length === 2 && choice && selected && choice.slice(1).includes(selected[1])) {
+      source = request[0].replace(choice[0], selected[0]);
+      if (quotes.some(q => !completeTimeQuote(source, q))) return clarification('ambiguous');
+      userText = source;
+    }
     const previous = readZone(request[0]);
     const latest = readZone(request.at(-1), true);
     if (previous?.issue && previous.literal && latest && !latest.issue) {
@@ -292,8 +313,15 @@ class PendingReminders {
     if (promptId) this.entries.set(this.key(msg, threadId), { ...request, promptId, expires: this.now() + this.ttlMs });
   }
   clear(msg, threadId) { this.entries.delete(this.key(msg, threadId)); }
+  forgetChat(chatId) {
+    for (const key of this.entries.keys()) if (String(JSON.parse(key)[0]) === String(chatId)) this.entries.delete(key);
+  }
   forgetUser(userId) {
-    for (const key of this.entries.keys()) if (String(JSON.parse(key)[1]) === String(userId)) this.entries.delete(key);
+    const target = String(userId);
+    for (const [key, request] of this.entries) {
+      if (String(JSON.parse(key)[1]) === target
+        || (request.sourceUserId != null && String(request.sourceUserId) === target)) this.entries.delete(key);
+    }
   }
 }
 

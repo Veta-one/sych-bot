@@ -3,6 +3,7 @@ const {
   buildTextPromptContext, extractTextDocument, isTextDocument,
 } = require('../services/documents');
 const { imageRequest, readImage } = require('./public-image');
+const { instructionText } = require('./content-policy');
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const RESEND = 'Не вижу нужное вложение. Пришли его ещё раз или ответь на него реплаем.';
@@ -29,6 +30,14 @@ function referencesFile(text) {
     || /^(?:(?:сыч|sych|@[a-z0-9_]+)[\s,!:]+)?(?:глянь|посмотри|оцени|разбери|прочитай|что (?:здесь|там|тут))[?!.,\s]*$/iu.test(text);
 }
 
+// This abbreviated form is only usable with a recent confirmed attachment.
+// In particular, "во второй лиге" must not reopen an earlier document.
+function fileFollowup(text) {
+  const phrase = text.trim().replace(/^(?:сыч|sych|@[a-z0-9_]+)[\s,!:]+/iu,'')
+    .replace(/[.!?\s]+$/u,'').replace(/\s+/g,' ');
+  return /^(?:а )?(?:(?:что(?: (?:там|было|написано|стоит))?|какое слово|какое число) )?(?:в|во|на) (?:перв|втор|трет|четв[её]рт|пят|последн|следующ|\d{1,3}-?)[а-яё]{0,3}(?: (?:строке|ячейке|пункте|столбце|листе|странице|слайде|кадре|абзаце|таблице))?$/iu.test(phrase);
+}
+
 function select({ msg, text, file, recent, source, clarifying }) {
   // A voice command already has its own transcript in the current request.
   const current = audio(file) ? null : file;
@@ -41,15 +50,17 @@ function select({ msg, text, file, recent, source, clarifying }) {
   const candidates = replied ? [replied] : viaBot ? ownFiles : recent;
   const offline = /не (?:открыва|загружа|скачива|смотри|читай|разбирай).{0,18}(?:файл|вложени|документ|фото|видео|картинк)|только (?:по )?подпис/iu.test(text);
   if (offline) return {};
-  if (compare && (photo(current) || /фото|снимк|картинк|скрин|изображени/iu.test(text))) {
-    const pair = (current ? [current,...candidates] : candidates).filter(photo).slice(0,2);
+  const fileTerms = /фото|снимк|картинк|скрин|изображени|вложени|файл|документ|таблиц|видео|txt|pdf|docx|xlsx|pptx/iu.test(text);
+  const twoFiles = /(?:дв[ае]|об[ае]|эти|присланные|предыдущ\p{L}*|втор\p{L}*) (?:фото|снимк|картинк|скрин|изображени|вложени|файл|документ|таблиц|видео|txt|pdf|docx|xlsx|pptx)|с (?:прошл|предыдущ|перв)|(?:фото|документ|файл|txt|pdf) (?:с|и) (?:фото|документ|файл|txt|pdf)/iu.test(text);
+  const comparingPair = compare && !currentUrl && (twoFiles || (current && (replied || viaBot))
+    || (!current && fileTerms && (candidates.length > 1 || /отлича/iu.test(text))));
+  if (comparingPair) {
+    const pair = (current ? [current,...candidates] : candidates).slice(0,2);
     if (pair.length === 2) return { files:pair };
-    if (pair.length && /два|две|оба|обе|предыдущ|второ|отлича/iu.test(text)) {
-      return { error:'Вижу только одно фото. Пришли второе в ответ на первое и попроси сравнить.' };
-    }
+    return { error:'Для сравнения нужны оба вложения. Пришли второе в ответ на первое и попроси сравнить.' };
   }
   if (current) return { files:[current] };
-  const url = imageRequest(text,msg.reply_to_message?.text || msg.reply_to_message?.caption);
+  const url = imageRequest(text,instructionText(msg.reply_to_message));
   if (url) return { url };
   if (currentUrl || msg.entities?.some(e => e?.type === 'text_link')) return {};
   if (replied) {
@@ -59,7 +70,7 @@ function select({ msg, text, file, recent, source, clarifying }) {
       && !/на фото|на картинк|на скрин|изображени/iu.test(text)) return {};
     return { files:[replied] };
   }
-  const continued = clarifying || referencesFile(text)
+  const continued = clarifying || referencesFile(text) || fileFollowup(text)
     || /строк|столбц|страниц|лист[аеу]|таблиц|кадр|слайд|что (?:было|написано|говорит)|(?:^|\s)а (?:в |во |на )?(?:перв|втор|трет|последн)|перепроверь/iu.test(text);
   if (ownFiles.length && continued) return { files:ownFiles };
   if (!msg.reply_to_message && recent.length && referencesFile(text)) return { files:recent.slice(0,1) };
@@ -122,7 +133,9 @@ async function load(selection, adapters) {
     try {
       const result = await readFile(file,adapters);
       if (result.error || files.length === 1 || !adapters.current()) return result;
-      pair.push({ ...result, label: pair.length ? 'Первое фото, отправлено раньше' : 'Второе фото, отправлено позже' });
+      const kind = photo(file) ? 'фото' : 'вложение';
+      const label = pair.length ? 'Первое ' + kind + ', отправлено раньше' : 'Второе ' + kind + ', отправлено позже';
+      pair.push({ ...result, label });
     } catch {
       const error = audio(file) ? AUDIO_FAIL : file.kind === 'document'
         ? 'Не смог разобрать файл. Попробуй прислать его ещё раз или вставь текст сюда.'
@@ -130,7 +143,14 @@ async function load(selection, adapters) {
       return { error };
     }
   }
-  return pair.length ? { buffer:pair.reverse() } : {};
+  // Keep the model's native parts and extracted text distinct. Never supply
+  // a text document as an undefined image buffer, or discard either side.
+  if (!pair.length) return {};
+  pair.reverse();
+  const media = pair.filter(item => item.buffer);
+  const externalContext = pair.filter(item => item.externalContext)
+    .map(item => item.label + '\n' + item.externalContext).join('\n\n');
+  return { buffer:media.length ? media : null, externalContext };
 }
 
-module.exports = { fileOf, select, load };
+module.exports = { fileOf, fileFollowup, select, load };

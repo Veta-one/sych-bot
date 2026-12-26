@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { research, pageExcerpt, writerExcerpt, renderFoundSources, citedSources, exactPostUrls, postKey,
-  evidenceContext, answerAuditPrompt, normalizeSources } = require('../src/services/research');
+  evidenceContext, answerAuditPrompt, normalizeSources, renderSourceOptions } = require('../src/services/research');
 
 const link = 'https://show.example.org/schedule';
 const fact = 'Касса планетария закрывается в 18:47.';
@@ -324,6 +324,101 @@ test('provider dates enrich a duplicate supplied page without another read or re
   assert.equal(result.sources[0].url, link);
   assert.equal(result.sources[0].publishedAt, publishedDate);
   assert.equal(result.hasSearchMaterial, true);
+});
+
+function optionSources() {
+  return { foundSources: [
+    { id: 'S1', url: 'https://t.me/observatory/15', title: 'Время сеансов', publishedAt: '2026-12-24' },
+    { id: 'S2', url: 'https://t.me/observatory/16', title: 'Программа выходных', periodUnverified: true },
+    { id: 'S3', url: 'https://t.me/observatory/16?utm_source=feed', title: 'Дубликат' },
+    { id: 'S4', url: link, title: 'Касса планетария', snippet: 'Сырой непроверенный текст.' },
+    { id: 'S5', url: 'https://show.example.org/visit', title: 'Как добраться' },
+  ] };
+}
+
+test('visible options preserve the requested order, actual URLs, dates and different posts on one host', () => {
+  const options = [{ id: 'S2', note: 'Здесь программа на выходные.', url: 'https://outside.example.org/bogus' },
+    { id: 'S99', note: 'Придуманное.' }, { id: 'S3', note: 'Дубликат.' },
+    { id: 'S1', note: 'Тут указано время сеансов.' }];
+  const output = renderSourceOptions(optionSources(), { options });
+  assert.match(output, /^1\. \[Программа выходных · t\.me\]\(https:\/\/t\.me\/observatory\/16\)/);
+  assert.match(output, /дата публикации не подтверждена/);
+  assert.match(output, /Здесь программа на выходные\.[\s\S]*2\. \[Время сеансов · t\.me\]\(https:\/\/t\.me\/observatory\/15\)[\s\S]*2026-12-24[\s\S]*Тут указано время сеансов\./);
+  assert.doesNotMatch(output, /S\d|<details|outside|utm_|Дубликат|Придуманное|Касса/);
+  assert.equal((output.match(/https:/g) || []).length, 2);
+  assert.doesNotMatch(renderSourceOptions(optionSources(), { options, limit: 1 }), /сеансов/);
+});
+
+test('missing or unusable suggestions fall back to new titles and domains without copying provider prose', () => {
+  for (const options of [undefined, [], null, 'S1', [{ id: 'S999', note: 'Неверный ID.' }]]) {
+    const output = renderSourceOptions(optionSources(), { options, previousUrls: ['https://t.me/observatory/15?utm_source=chat'] });
+    assert.match(output, /Программа выходных[\s\S]*Касса планетария · show\.example\.org[\s\S]*Как добраться/);
+    assert.doesNotMatch(output, /Неверный|Дубликат|Время сеансов|Сырой|<details|Проверено/);
+    assert.equal((output.match(/https:/g) || []).length, 3);
+  }
+  assert.equal(renderSourceOptions(optionSources(), { limit: 0 }), '');
+});
+
+test('unread user links, out-of-scope pages, unsafe destinations and service IDs are ineligible even by explicit ID', () => {
+  const foundSources = [{ id: 'I1' }, { id: 'S0' }, { id: 'S1', readStatus: 'out_of_scope' },
+    { id: 'S2', supplied: true, readStatus: 'unavailable' }, { id: 'S3', supplied: true, readStatus: 'unread' },
+    { id: 'S4', readStatus: 'limit' }, { id: 'S5', url: 'http://localhost/private' },
+    { id: 'S6', url: 'https://name:password@outside.example.org/' }]
+    .map(item => ({ title: 'Не показывать', url: link, ...item }));
+  const options = foundSources.map(({ id }) => ({ id, note: 'Не должно быть видно.' }));
+  assert.equal(renderSourceOptions({ foundSources }, { options }), '');
+  assert.equal(renderSourceOptions({ foundSources }), '');
+  const source = { id: 'S7', title: 'Исходная страница', url: link, supplied: true, readStatus: 'read' };
+  assert.match(renderSourceOptions({ foundSources: [...foundSources, source] }), /Исходная страница/);
+});
+
+test('a valid choice keeps its exact address even when the optional explanation is missing or unsafe', () => {
+  for (const note of [undefined, '', null, {}, 'Подмена https://outside.example.org']) {
+    const output = renderSourceOptions(optionSources(), { options: [{ id: 'S2', note }] });
+    assert.match(output, /Программа выходных · t\.me\]\(https:\/\/t\.me\/observatory\/16\)/);
+    assert.doesNotMatch(output, /Касса|сеансов|Подмена|outside|undefined/);
+    assert.equal((output.match(/https:/g) || []).length, 1);
+  }
+});
+
+test('titles and model notes cannot introduce links, Telegram markup or internal IDs', () => {
+  const result = optionSources();
+  result.foundSources[0].title = '[Подделка](https://bad.example.org) <img src="fake">';
+  for (const note of ['См. https://bad.example.org', 'См. чужой.рф', 'Пиши @baddomain', 'Проверь [S27].',
+    '<a href="tg://user?id=4">Подмена</a>', '[Подмена](invalid)', 'Открой bad.example.org',
+    'См. &lt;script&gt;', 'Открой **жирную** ссылку']) {
+    const output = renderSourceOptions(result, { options: [{ id: 'S1', note }] });
+    assert.doesNotMatch(output, /Подделка|Подмена|Открой|bad|чужой|S27|img|tg:|script|[<>]/);
+    assert.match(output, /https:\/\/t\.me\/observatory\/15/);
+  }
+});
+
+test('ordinary title separators and dated results with an uncertain publication period stay informative', () => {
+  const foundSources = [{ id: 'S1', url: link, title: 'Планетарий | Входные билеты',
+    publishedAt: '2026-12-24', periodUnverified: true }];
+  const output = renderSourceOptions({ foundSources });
+  assert.match(output, /Планетарий.*Входные билеты · show\.example\.org/);
+  assert.match(output, /2026-12-24.*период не подтверждён/);
+});
+
+test('ordinary Telegram Markdown and plain-text retries both retain provider links', async () => {
+  const box = { exports: {} };
+  const sent = [];
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve('../src/utils/rich'), 'utf8'), {
+    module: box, console: { error() {} },
+    require: name => name === 'axios' ? { post: async () => { throw new Error('Unsupported rich format'); } }
+      : name === '../config' ? { telegramToken: 'test' } : name === './quotes' ? require('../src/utils/quotes') : {},
+  });
+  const result = optionSources();
+  const markdown = renderSourceOptions(result);
+  const delivery = await box.exports.sendRich({ sendMessage: async (_, text, opts) => {
+    sent.push({ text, mode: opts.parse_mode });
+    if (opts.parse_mode) throw new Error('Rejected Markdown');
+    return { message_id: 1 };
+  } }, 1, { markdown });
+  assert.equal(delivery.mode, 'fallback');
+  assert.deepEqual(sent.map(row => row.mode), ['Markdown', undefined]);
+  for (const { text } of sent) for (const index of [0, 1, 3]) assert.ok(text.includes(result.foundSources[index].url));
 });
 
 test('the excerpt budget preserves literal unicode and separate context without splitting surrogate pairs', () => {

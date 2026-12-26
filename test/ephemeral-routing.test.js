@@ -122,6 +122,7 @@ function harness({ answer, send, download, publish, now, answerTimeoutMs, integr
     state.publicRecorded.push({ chat, text });
   };
   const handler = createEphemeralHandler({ config, storage, ai, sendRich, download: get,
+    readPublicImage: async url => ({ buffer: await get(url), mimeType: 'image/png' }),
     getPublicHistory: () => publicHistory, publishMessage, onPublicMessage, ...(now ? { now } : {}),
     ...(answerTimeoutMs ? { answerTimeoutMs } : {}) });
   let processMessage;
@@ -202,6 +203,27 @@ test('owner hidden reply combines request text, link, own photo and replied phot
   assert.equal(h.state.sent[0].opts.threadId, 184);
   assert.ok(h.state.sent[1].opts.ephemeral.editId);
   assertPrivateOnly(h.state);
+});
+
+test('hidden requests skip both current and replied image URLs when not asked or opening them is prohibited', async () => {
+  for (const command of ['/ask', '/say']) {
+    for (const text of ['Без интернета расскажи про фото', 'Не открывай ссылку, оцени только подпись',
+      'Переведи название на английский', 'Только в этом файле посмотри на картинку']) {
+      const h = harness();
+      await h.handle({ text: command + ' ' + text + ' https://images.example/new.jpg',
+        reply_to_message: { message_id: 12, from: { id: OTHER }, text: 'Title https://images.example/old.png' } });
+      assert.deepEqual(h.state.downloads, [], text);
+      assert.equal(h.state.answers[0].images, null);
+    }
+  }
+});
+
+test('a hidden question about the current URL does not also download an unrelated previous image', async () => {
+  const h = harness();
+  await h.handle({ text: '/ask Опиши это фото https://images.example/current.png',
+    reply_to_message: { message_id: 12, from: { id: OTHER }, text: 'https://images.example/other.png' } });
+  assert.deepEqual(h.state.downloads, ['https://images.example/current.png']);
+  assert.equal(h.state.answers[0].images.length, 1);
 });
 
 test('hidden text/link and image URL use the ordinary AI request while source text remains distinct', async () => {
@@ -1081,4 +1103,34 @@ test('ask and say read and publish public context only inside their own forum to
   assert.ok(!h.state.answers.at(-1).history.some(m=>m.text==='topic_one_public'));
   await publicInput(33,10,'Сыч, продолжим');
   assert.ok(h.state.answers.at(-1).history.some(m=>m.text==='topic_one_public'));
+});
+
+test('quoted hidden content cannot select a public command, attach a URL or request a mention', async () => {
+  for (const command of ['/say', '/mute', '/ban']) {
+    const h = harness();
+    const text = command + ' пример';
+    await h.handle({ text, entities: [{ type: 'blockquote', offset: 0, length: text.length }] });
+    assert.equal(h.state.publications.length + h.state.publicEffects.length, 0);
+    assert.equal(h.state.answers.length, 0);
+  }
+  for (const caption of [false, true]) {
+    const h = harness();
+    const prefix = '/ask Переведи фрагмент\n';
+    const quote = 'Погугли https://sources.example/chapter';
+    const text = prefix + quote;
+    const entities = [{ type: 'pre', offset: prefix.length, length: quote.length },
+      { type: 'text_link', url: 'https://sources.example/trap', offset: prefix.length, length: 5 }];
+    await h.handle(caption ? { text: undefined, caption: text, caption_entities: entities } : { text, entities });
+    const input = h.state.answers[0].input;
+    assert.equal(input.requestText, 'Переведи фрагмент');
+    assert.match(input.text, /Погугли/);
+    assert.doesNotMatch(JSON.stringify(input.sourceContext || {}), /sources\.example/);
+  }
+  const h = harness();
+  const part = 'отметь автора';
+  const prefix = '/say Переведи\n';
+  await h.handle({ text: prefix + part, entities: [{ type: 'blockquote', offset: prefix.length, length: part.length }] });
+  assert.equal(h.state.answers.length, 1);
+  assert.equal(h.state.publications.length, 1);
+  assert.equal(h.state.publications[0].target, null);
 });

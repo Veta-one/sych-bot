@@ -1,6 +1,8 @@
 const { withTimeout } = require('../utils/async');
 const { runPrivateWork } = require('../utils/private-context');
 const { buildSourceContext } = require('../utils/source-context');
+const { imageRequest, readImage } = require('../utils/public-image');
+const { instructionText } = require('../utils/content-policy');
 
 const PRIVATE_TTL_MS = 30 * 60 * 1000;
 const MAX_PRIVATE_DIALOGS = 64;
@@ -20,7 +22,7 @@ function isEphemeralMessage(msg) {
   return msg?.ephemeral_message_id !== undefined;
 }
 
-function createEphemeralHandler({ config, storage, ai, sendRich, download, getPublicHistory,
+function createEphemeralHandler({ config, storage, ai, sendRich, download, getPublicHistory, readPublicImage = readImage,
   publishMessage, onPublicMessage = () => {}, now = Date.now, answerTimeoutMs = 120000 }) {
   const dialogs = new Map();
   const inFlight = new Set();
@@ -39,26 +41,20 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
     while (publicRequests.size > MAX_PUBLIC_REQUESTS) publicRequests.delete(publicRequests.keys().next().value);
   };
 
-  async function readMedia(bot, message, label) {
+  async function readMedia(bot, message, label, publicImage) {
     if (!message) return null;
     const photo = message.photo?.at(-1);
     const imageDocument = message.document?.mime_type?.startsWith('image/') ? message.document : null;
     const sticker = message.sticker && !message.sticker.is_animated && !message.sticker.is_video ? message.sticker : null;
     const media = photo || imageDocument || sticker;
-    let url;
-    let mimeType = imageDocument?.mime_type || (sticker ? 'image/webp' : 'image/jpeg');
-    if (media) {
-      if (media.file_size > MAX_MEDIA_BYTES) throw new Error('MEDIA_TOO_LARGE');
-      url = await bot.getFileLink(media.file_id);
-    } else {
-      const text = message.text || message.caption || '';
-      const match = text.match(/https?:\/\/[^\s<>]+\.(?:jpg|jpeg|png|webp|gif|bmp)(?:\?[^\s<>]*)?/i);
-      if (!match) return null;
-      url = match[0];
-      const extension = new URL(url).pathname.split('.').pop().toLowerCase();
-      mimeType = extension === 'jpg' ? 'image/jpeg' : `image/${extension}`;
+    if (!media) {
+      if (!publicImage) return null;
+      const { buffer, mimeType } = await readPublicImage(publicImage);
+      return { buffer, mimeType, label };
     }
-    const result = await download(url);
+    if (media.file_size > MAX_MEDIA_BYTES) throw new Error('MEDIA_TOO_LARGE');
+    const mimeType = imageDocument?.mime_type || (sticker ? 'image/webp' : 'image/jpeg');
+    const result = await download(await bot.getFileLink(media.file_id));
     const buffer = Buffer.isBuffer(result) ? result : Buffer.from(result.data);
     if (!buffer.length || buffer.length > MAX_MEDIA_BYTES) throw new Error('MEDIA_TOO_LARGE');
     return { buffer, mimeType, label };
@@ -89,7 +85,9 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
 
     try {
       let text = msg.text || msg.caption || '';
-      const match = text.trimStart().match(/^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?=\s|$)/i);
+      const masked = instructionText(msg);
+      const start = text.length - text.trimStart().length;
+      const match = masked.slice(start).match(/^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?=\s|$)/i);
       let command = match ? match[1].toLowerCase() : null;
       if (match?.[2]) {
         if (!identities.has(bot)) {
@@ -133,7 +131,11 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         return true;
       }
 
-      if (match) text = text.trimStart().slice(match[0].length).trim();
+      const offset = match ? text.length - text.slice(start + match[0].length).trimStart().length : 0;
+      if (match) text = text.slice(offset).trimEnd();
+      const instruction = masked.slice(offset).trim();
+      const entities = (msg.text ? msg.entities : msg.caption_entities)?.map(entity =>
+        Number.isSafeInteger(entity?.offset) ? { ...entity, offset: entity.offset - offset } : entity);
       const source = msg.reply_to_message;
       const isPublic = command === 'say';
       const isMuted = () => storage.isTopicMuted?.(msg.chat.id, threadFor(msg) || null)
@@ -147,10 +149,10 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         return true;
       }
       let target = null;
-      const mentionMatches = [...text.matchAll(/(?<![\p{L}\p{N}_])(?:(не)\s+)?(?:т[еэ]гни(?:те)?|т[еэ]гай(?:те)?|т[еэ]гнуть|отметь(?:те)?|отметить|отмечай(?:те)?|отмечать|упомяни(?:те)?|упомянуть|упоминай(?:те)?|упоминать)\s+(?:(?:именно|пожалуйста)\s+)?(автор(?:а|у|ом|е)?|его|её|ее|пользовател(?:ь|я|ю|ем|е)|участник(?:а|у|ом|е)?|человек(?:а|у|ом|е)?|@[a-z0-9_]{3,32})(?=$|[\s,.!?])/giu)];
+      const mentionMatches = [...instruction.matchAll(/(?<![\p{L}\p{N}_])(?:(не)\s+)?(?:т[еэ]гни(?:те)?|т[еэ]гай(?:те)?|т[еэ]гнуть|отметь(?:те)?|отметить|отмечай(?:те)?|отмечать|упомяни(?:те)?|упомянуть|упоминай(?:те)?|упоминать)\s+(?:(?:именно|пожалуйста)\s+)?(автор(?:а|у|ом|е)?|его|её|ее|пользовател(?:ь|я|ю|ем|е)|участник(?:а|у|ом|е)?|человек(?:а|у|ом|е)?|@[a-z0-9_]{3,32})(?=$|[\s,.!?])/giu)];
       const mentionObject = mentionMatches.find(match => !match[1])?.[2];
       const explicitUsername = mentionObject?.startsWith('@') ? mentionObject.slice(1)
-        : mentionMatches.some(match => match[1]) ? null : text.match(/(?:^|\s)@([a-z0-9_]{3,32})(?=$|[^a-z0-9_])/i)?.[1];
+        : mentionMatches.some(match => match[1]) ? null : instruction.match(/(?:^|\s)@([a-z0-9_]{3,32})(?=$|[^a-z0-9_])/i)?.[1];
       const wantsMention = Boolean(mentionObject);
       const mentionsAuthor = /^(?:автор(?:а|у|ом|е)?|его|её|ее)$/iu.test(mentionObject || '');
       if (isPublic && (mentionsAuthor || (wantsMention && !explicitUsername))) {
@@ -191,16 +193,19 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
       responseId = ack.ephemeralMessageId;
       responseDate = ack.messageDate;
       if (!Number.isSafeInteger(responseId) || responseId === 0) throw new Error('MISSING_EPHEMERAL_ID');
+      const targetImage = imageRequest(instruction, instructionText(source));
+      const currentImage = targetImage && instruction.includes(targetImage);
       const images = (await Promise.all([
-        readMedia(bot, { ...msg, text, caption: text }, 'Изображение из твоего запроса'),
-        readMedia(bot, source, 'Изображение сообщения, на которое ты ответил'),
+        readMedia(bot, msg, 'Изображение из твоего запроса', currentImage && targetImage),
+        readMedia(bot, source, 'Изображение сообщения, на которое ты ответил', !currentImage && targetImage),
       ])).filter(Boolean);
       const publicHistory = (getPublicHistory(msg.chat.id, msg) || []).slice(-20).map(entry => ({ ...entry }));
       const input = { sender: msg.from.first_name || 'Владелец', text: text || 'Разбери сообщение или изображение, на которое я ответил.', replyText: sourceText };
+      if (text && (isPublic || text !== instruction)) input.requestText = instruction;
       // Private text never enters the public source cache. A /say request may
       // read its current public reply, never a previous /ask origin.
       const sourceContext = buildSourceContext({
-        text, entities: msg.entities, caption_entities: msg.caption_entities, reply_to_message: source,
+        text, entities, reply_to_message: source,
         chat: msg.chat, message_thread_id: threadFor(msg), business_connection_id: msg.business_connection_id,
       }, { botId: config.botId,
         inheritedContext: isPublic ? undefined : confirmedDialog?.sourceContext });

@@ -1,3 +1,4 @@
+const { instructionText } = require('./content-policy');
 const MAX_SOURCE_CHARS = 8000;
 const MAX_SOURCE_URLS = 32;
 const MAX_REPLY_DEPTH = 4;
@@ -22,8 +23,18 @@ function publicChain(message, botId) {
   return chain.reverse();
 }
 
+// A later recheck can scan the cached post text as well as its URL list.
+// Retain the quoted words as data without turning any quoted URL into a target.
+function sourceDataText(message) {
+  const raw = String(message?.text || message?.caption || '');
+  const masked = instructionText(message);
+  if (raw === masked) return raw;
+  return raw.replace(/https?:\/\/[^\s<>"']+/gi, (url,offset) =>
+    masked.startsWith(url,offset) ? url : '[ссылка внутри цитаты]');
+}
+
 function collectUrls(message, append) {
-  const text = String(message?.text || message?.caption || '').slice(0, MAX_SCAN_CHARS);
+  const text = instructionText(message).slice(0, MAX_SCAN_CHARS);
   for (const match of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
     let url = match[0].replace(/[.,;!]+$/, '');
     const pairs = { ')': '(', ']': '[', '}': '{' };
@@ -35,9 +46,16 @@ function collectUrls(message, append) {
     }
     append(url);
   }
-  for (const entity of [...(Array.isArray(message?.entities) ? message.entities.slice(0, 256) : []),
-    ...(Array.isArray(message?.caption_entities) ? message.caption_entities.slice(0, 256) : [])]) {
-    if (entity?.type === 'text_link') append(entity.url);
+  const original = String(message?.text || message?.caption || '').slice(0, MAX_SCAN_CHARS);
+  const entities = message?.text ? message.entities : message?.caption_entities;
+  for (const entity of Array.isArray(entities) ? entities.slice(0,256) : []) {
+    if (entity?.type !== 'text_link') continue;
+    if (original !== text) {
+      const { offset, length } = entity;
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length <= 0
+        || offset + length > text.length || text.slice(offset,offset+length) !== original.slice(offset,offset+length)) continue;
+    }
+    append(entity.url);
   }
 }
 
@@ -45,7 +63,7 @@ function isSourceRecheck(message) {
   if (!message || message.reply_to_message || message.ephemeral_message_id !== undefined
     || message.chat?.type === 'private' || message.photo || message.document || message.video
     || message.voice || message.audio || message.sticker) return false;
-  const text = String(message.text || message.caption || '').trim();
+  const text = instructionText(message).trim();
   if (!text || text.length > 160 || /https?:\/\//i.test(text)) return false;
   for (const entities of [message.entities, message.caption_entities]) {
     if (Array.isArray(entities) && entities.some(entity => ['url', 'text_link'].includes(entity?.type))) return false;
@@ -77,7 +95,7 @@ function buildSourceContext(message, { inheritedContext, botId, omitCurrent = fa
   // Once bound, preserve the original question/post instead of replacing it
   // with a recheck or repeating an erroneous bot answer as source evidence.
   const texts = inheritedText ? [inheritedText] : chain.filter(item => !omitCurrent || item !== message).map(item =>
-    String(item.text || item.caption || '').slice(0, MAX_SOURCE_CHARS)).filter(Boolean);
+    sourceDataText(item).slice(0, MAX_SOURCE_CHARS)).filter(Boolean);
   for (const item of chain) collectUrls(item, append);
   const joined = texts.join('\n\n');
   const marker = '\n[Исходный контекст сокращён]\n';
@@ -98,7 +116,7 @@ function sourceUserIds(message, botId) {
 function turnSource(msg, botId, previous, question) {
   const incoming = [];
   collectUrls(msg, url => incoming.push(url));
-  const request = String(msg.text || msg.caption || '').slice(0, MAX_SOURCE_CHARS);
+  const request = instructionText(msg).slice(0, MAX_SOURCE_CHARS);
   const combine = /сравн|сопостав|разниц|отлича|обе (?:ссылки|страницы)|оба (?:источника|сайта)|все ссылки|вместе с|compare|both/iu.test(request)
     && (new Set(incoming).size < 2 || /предыдущ|прежн|из реплая|со стар|previous/iu.test(request))
     && !/(?:не сравнивай|только (?:эту|новую)|вместо прежн)/iu.test(request);
@@ -128,4 +146,4 @@ function turnSource(msg, botId, previous, question) {
   };
 }
 
-module.exports = { buildSourceContext, sourceUserIds, isSourceRecheck, turnSource, MAX_SOURCE_CHARS, MAX_SOURCE_URLS, MAX_REPLY_DEPTH };
+module.exports = { buildSourceContext, sourceUserIds, sourceDataText, isSourceRecheck, turnSource, MAX_SOURCE_CHARS, MAX_SOURCE_URLS, MAX_REPLY_DEPTH };

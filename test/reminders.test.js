@@ -106,6 +106,78 @@ test('partial clock and calendar quotes cannot silently move an alarm', () => {
   }
 });
 
+const reviewNow = Date.parse('2026-12-26T14:00:00Z');
+const decideAtReview = (userText, ...timeQuotes) => resolveReminderDecision(
+  { intent: 'schedule', timeSource: 'request', timeQuotes }, { userText, now: reviewNow });
+
+test('omitted unsupported lower-case zones after a time of day need a numeric clarification', () => {
+  for (const quote of ['завтра в 10 утра', 'завтра в десять утра', 'завтра в 7 вечера', 'завтра в 10:00 утра']) {
+    const request = 'напомни ' + quote + ' по чите купить хлеб';
+    const decision = decideAtReview(request, quote);
+    assert.equal(decision.kind, 'clarify', request);
+    assert.match(decision.question, /часовой пояс/);
+  }
+  const resolved = decideAtReview('напомни завтра в 10 утра по чите купить хлеб\nУточнение пользователя: UTC+9',
+    'завтра в 10 утра', 'UTC+9');
+  assert.equal(resolved.targetTime, '2026-12-27T01:00:00.000Z');
+  assert.equal(resolved.reminderText, 'купить хлеб');
+});
+
+test('a time choice cannot be hidden by quoting one hour or by dropping the connector', () => {
+  for (const [when, ...quotes] of [
+    ['завтра в 10 или в 11', 'завтра в 10'],
+    ['завтра в 10 либо в 11', 'завтра', 'в 11'],
+    ['завтра в десять или одиннадцать', 'завтра в десять'],
+    ['завтра в 10 утра или в 11 утра', 'завтра в 10 утра'],
+    ['завтра в 10 или в 11', 'завтра в 10', 'в 11'],
+    ['завтра в 10 и в 11', 'завтра в 10 и в 11'],
+  ]) {
+    assert.equal(decideAtReview('напомни ' + when + ' купить хлеб', ...quotes).kind, 'clarify', when);
+  }
+  const event = resolveReminderDecision({ ...plan, timeSource: 'context', timeQuotes: ['завтра в 10'] }, {
+    userText: 'напомни об этом', contextText: 'Сбор завтра в 10 или в 11', now: reviewNow,
+  });
+  assert.equal(event.kind, 'clarify');
+});
+
+test('a direct clarification selects one of two offered clocks without keeping the rejected time in the task', () => {
+  for (const [options, selected, targetTime] of [
+    ['в 10 или в 11', 'в 11', '2026-12-27T06:00:00.000Z'],
+    ['в 10 либо в 11', 'в 10', '2026-12-27T05:00:00.000Z'],
+    ['в 10:30 или в 11:15', 'в 11:15', '2026-12-27T06:15:00.000Z'],
+  ]) {
+    const text = 'напомни завтра ' + options + ' не забыть хлеб\nУточнение пользователя: ' + selected;
+    const result = decideAtReview(text, 'завтра', selected);
+    assert.equal(result.targetTime, targetTime, text);
+    assert.equal(result.reminderText, 'не забыть хлеб');
+  }
+  const stale = 'напомни завтра в 10 или в 11 купить хлеб\nУточнение пользователя: в 11';
+  assert.equal(decideAtReview(stale, 'завтра', 'в 10').kind, 'clarify');
+});
+
+test('a weekday and an explicit or relative calendar date must agree in the requested zone', () => {
+  for (const quote of ['в пятницу 27 декабря в 10', 'в пятницу 27.12.2026 в 10', 'в пятницу 2026-12-27 в 10',
+    'завтра в понедельник в 10', 'завтра 28 декабря в 10', 'в воскресенье и в понедельник в 10']) {
+    assert.equal(decideAtReview('напомни ' + quote + ' купить хлеб', quote).kind, 'clarify', quote);
+  }
+  for (const quote of ['в воскресенье 27 декабря в 10', 'завтра в воскресенье в 10', 'завтра 27 декабря в 10']) {
+    assert.equal(decideAtReview('напомни ' + quote + ' купить хлеб', quote).targetTime,
+      '2026-12-27T05:00:00.000Z', quote);
+  }
+  const quote = 'в понедельник 28 декабря в 01:00 по Владивостоку';
+  const result = decideAtReview('напомни ' + quote + ' купить хлеб', quote);
+  assert.equal(result.targetTime, '2026-12-27T15:00:00.000Z');
+});
+
+test('choices and prepositions in the task are not times or time zones', () => {
+  for (const subject of ['отправить письмо по почте', 'купить 2 или 3 груши', 'купить хлеб или сыр',
+    'взять билеты на 11 ряд', 'позвонить по работе']) {
+    const result = decideAtReview('напомни завтра в 10 утра ' + subject, 'завтра в 10 утра');
+    assert.equal(result.targetTime, '2026-12-27T05:00:00.000Z', subject);
+    assert.equal(result.reminderText, subject);
+  }
+});
+
 test('a follow-up can resolve an unknown city and fixed offsets in posts are not extra events', () => {
   const d = resolveReminderDecision({ ...plan, timeQuotes: ['завтра в 14:30', 'UTC+7'] }, {
     userText: 'Сыч, напомни завтра в 14:30 по Неведомску купить хлеб\nУточнение пользователя: UTC+7', now,
@@ -197,6 +269,86 @@ test('pending clarification is scoped to sender, chat, topic, business connectio
   pending.set(msg, 184, 88, { userText: 'напомни' });
   pending.forgetUser(42);
   assert.equal(pending.get(msg, 184), null);
+});
+
+test('forget removes pending reminders by requester, author of the quoted message or chat', () => {
+  const pending = new PendingReminders();
+  const msg = { chat: { id: -100 }, from: { id: 42 }, reply_to_message: { message_id: 88 } };
+  const anotherChat = { ...msg, chat: { id: -200 } };
+  const other = { ...msg, from: { id: 43 } };
+  for (const m of [msg, anotherChat, other]) {
+    pending.set(m, 184, 88, { userText: 'напомни завтра', contextText: 'Анонс', sourceUserId: 77 });
+    pending.set(m, 185, 88, { userText: 'напомни завтра', contextText: 'Анонс' });
+  }
+  assert.equal(pending.get(msg, 184).sourceUserId, 77);
+  pending.forgetUser('77');
+  for (const m of [msg, anotherChat, other]) {
+    assert.equal(pending.get(m, 184), null);
+    assert.ok(pending.get(m, 185), 'unattributed context cannot be matched by identical text');
+  }
+  pending.forgetChat('-100');
+  assert.equal(pending.get(msg, 185), null);
+  assert.equal(pending.get(other, 185), null);
+  assert.ok(pending.get(anotherChat, 185));
+  pending.forgetUser(42);
+  assert.equal(pending.get(anotherChat, 185), null);
+});
+
+function reminderDeliveryFixture() {
+  const box = { exports: {} };
+  const logs = [];
+  const log = (...args) => logs.push(args.join(' '));
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/services/reminder-delivery.js'), 'utf8'), {
+    module: box, require: () => ({ escapeHtml: s => s }), console: { log, error: log },
+  });
+  const tasks = [{ id: 98765, chatId: -97654, threadId: 22222, userId: 42, sourceUserId: 77, text: 'private-test' }];
+  const storage = {
+    getPendingReminders: () => tasks.slice(),
+    removeReminders: ids => { if (tasks.length && ids.includes(tasks[0].id)) tasks.shift(); },
+    forceSave() {},
+  };
+  return { create: box.exports.createReminderDelivery, tasks, storage, logs };
+}
+
+test('late cancellation, mute or ban during group authorization prevents reminder delivery', async () => {
+  for (const reason of ['forget', 'mute', 'ban']) {
+    const { create, tasks, storage } = reminderDeliveryFixture();
+    let release, sends = 0;
+    const bot = { requireGroupAccess: () => new Promise(resolve => { release = resolve; }) };
+    const deliver = create(bot, storage, async () => { sends++; });
+    const tick = deliver();
+    if (reason === 'forget') tasks.length = 0;
+    if (reason === 'mute') storage.isChatMuted = () => true;
+    if (reason === 'ban') storage.isBanned = () => true;
+    release();
+    await tick;
+    assert.equal(sends, 0, reason);
+    assert.equal(tasks.length, reason === 'forget' ? 0 : 1, reason);
+  }
+});
+
+test('delivery passes a live guard through to each transport attempt and respects cancellation', async () => {
+  const { create, tasks, storage } = reminderDeliveryFixture();
+  const decisions = [];
+  const deliver = create({}, storage, async (_bot, _chatId, _body, { shouldSend }) => {
+    decisions.push(shouldSend());
+    storage.isChatMuted = () => true;
+    decisions.push(shouldSend());
+    return { ok: false, cancelled: true };
+  });
+  await deliver();
+  assert.deepEqual(decisions, [true, false]);
+  assert.equal(tasks.length, 1, 'a paused send is not a successful delivery');
+});
+
+test('reminder diagnostics report only the outcome without user data or provider error text', async () => {
+  const { create, tasks, storage, logs } = reminderDeliveryFixture();
+  await create({}, storage, async () => { throw new Error('private-test'); })();
+  assert.equal(tasks.length, 1);
+  await create({}, storage, async () => ({ ok: true }))();
+  assert.equal(tasks.length, 0);
+  assert.equal(logs.length, 2);
+  assert.doesNotMatch(logs.join('\n'), /98765|97654|22222|private-test/);
 });
 
 test('reminder delivery preserves topic and reply and retries failed sends without losing data', async () => {

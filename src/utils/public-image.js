@@ -10,7 +10,8 @@ function imageRequest(text, replyText = '') {
   const request = String(text || '').slice(0, 8000);
   const intent = request.replace(/^\s*>.*$/gm, ' ')
     .replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|"[^"]*"|'[^'\n]*'|https?:\/\/\S+/gi, ' ');
-  if (!/(?:фото|картинк|снимк|снимок|изображени|скрин|photo|picture|image)/iu.test(intent)
+  if ((!/(?:фото|картинк|снимк|снимок|изображени|скрин|photo|picture|image)/iu.test(intent)
+      && !(/https?:\/\//i.test(request) && /(?:опиши|посмотри|глянь|оцени|describe|review)/iu.test(intent)))
     || !/(?:опиши|посмотри|глянь|разбер|проанализируй|прочитай|оцени|распознай|(?:что|кто|где) (?:там |тут |здесь )?(?:на |за |изображ|видно|показан)|describe|what (?:is )?(?:in|on)|read)/iu.test(intent)
     || /не используй (?:сеть|интернет)|без (?:выхода в )?(?:сеть|интернет)/iu.test(intent)
     || /(?<!\p{L})не\s+(?:(?:надо|нужно|стоит)\s+)?(?:смотр|скач|загруж|загруз|откры|разбир|описы)|без интернет/iu.test(intent)

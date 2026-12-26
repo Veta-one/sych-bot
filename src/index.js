@@ -86,6 +86,16 @@ bot._request = async (method, options = {}) => {
     && Number(options.form?.chat_id) < 0) {
     await groupAccess.requireAccess(options.form.chat_id);
   }
+  // SDK fallbacks keep the local guard through form spreads. Remove it
+  // immediately after the final access check, before entering the SDK transport.
+  const key = Symbol.for('sych.shouldSend');
+  if (options.form && Object.hasOwn(options.form, key)) {
+    const guard = options.form[key];
+    delete options.form[key];
+    let send = false;
+    try { send = guard() === true; } catch { /* fail closed */ }
+    if (!send) throw Object.assign(new Error('Delivery cancelled'), { code: 'STRICT_DELIVERY_CANCELLED' });
+  }
   return originalRequest(method, options);
 };
 bot.on('my_chat_member', update => {
@@ -271,7 +281,7 @@ registerKnownGroupCommands().catch(() => console.error('[COMMANDS] Owner menu re
 
 // === ТИКЕР НАПОМИНАЛОК (Проверка каждую минуту) ===
 const deliverReminders = createReminderDelivery(bot, storage);
-setInterval(() => deliverReminders().catch(error => console.error(`[REMINDER TICK ERROR] ${error.message}`)), 60000);
+setInterval(() => deliverReminders().catch(() => console.error('[REMINDER] TICK_FAILED')), 60000);
 
 // Обработка ошибок поллинга
 bot.on('polling_error', (error) => {

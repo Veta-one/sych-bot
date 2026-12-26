@@ -1193,7 +1193,9 @@ test('topics and business connections have isolated histories, matching names ge
   assert.match(history[0].role,/Саша/);
   assert.match(history[0].role,/2026/);
   assert.doesNotMatch(JSON.stringify({input,history}),/6317372|9221314|reader_one|reader_two/);
-  assert.equal(JSON.stringify({input,history}).split(question).length,2);
+  const {requestText,...visibleInput}=input;
+  assert.equal(requestText,question,'routing uses only the author instruction');
+  assert.equal(JSON.stringify({visibleInput,history}).split(question).length,2);
 });
 
 test('interleaved topics do not evict each other, and a short follow-up keeps a recent own anchor', async () => {
@@ -1697,4 +1699,340 @@ test('when a participant forgets, a pending answer using their visible history c
   await pending;
   assert.equal(h.state.sent.length,1);
   assert.doesNotMatch(JSON.stringify(h.state.sent),/SYNTHETIC_ORIGIN/);
+});
+
+test('forget removes delivered answers, their open clarifications and confirmed links based on visible chat',async()=>{
+  for (const command of ['Сыч, забудь меня','/reset@Siitch_bot']) {
+    const h=harness();
+    await h.message({from:firstSasha,text:'Встреча в 15:23 на маяке.'});
+    h.state.answerResponder=policy=>{policy.onClarification?.('Маяк в 15:23, верно?');return 'Маяк в 15:23, верно?';};
+    const request=await h.message({from:secondSasha,text:'Сыч, во сколько встреча?'});
+    assert.match(JSON.stringify(h.state.answers[0].history),/15:23/);
+    h.state.answerResponder=null;
+    await h.message({from:firstSasha,text:command});
+    await h.message({from:secondSasha,text:'Да'});
+    await h.message({from:secondSasha,text:'Уточни подробно',reply_to_message:request});
+    assert.equal(h.state.answers.length,1,command);
+    await h.message({from:secondSasha,text:'Сыч, ты уверен?'});
+    const {input,history}=h.state.answers.at(-1);
+    assert.doesNotMatch(JSON.stringify({input,history}),/15:23/);
+    assert.doesNotMatch(input.sourceContext.text,/во сколько встреча/);
+  }
+});
+
+test('history dependencies stop at the rolling window rather than poisoning every later turn',async()=>{
+  const h=harness({config:{contextSize:3}});
+  await h.message({from:firstSasha,text:'Маркер первой беседы'});
+  h.state.answerResponder=()=> 'Ответ о первой беседе';
+  await h.message({from:secondSasha,text:'Сыч, что обсуждалось?'});
+  h.state.answerResponder=()=> 'Независимый ответ о погоде';
+  const weather=await h.message({from:secondSasha,text:'Сыч, какая погода?'});
+  assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/Маркер первой/);
+  await h.message({from:firstSasha,text:'Сыч, забудь меня'});
+  await h.message({from:secondSasha,text:'Уточни',reply_to_message:weather});
+  assert.equal(h.state.answers.length,3);
+  assert.match(JSON.stringify(h.state.answers.at(-1).history),/Независимый ответ/);
+});
+
+function documentHarness() {
+  const h=harness();
+  h.bot.getFileLink=async id=>{
+    (h.state.files||=[]).push(id);
+    h.state.download=Buffer.from('Содержание '+id);
+    return 'mock://'+id;
+  };
+  return h;
+}
+
+test('explicit comparisons keep both TXT contents or the text and the photo, with distinct labels',async()=>{
+  for(const [a,b] of [['photo','document'],['document','photo'],['document','document']]){
+    const h=documentHarness();
+    const media=(kind,id)=>kind==='photo'?{photo:[{file_id:id}]}:{document:{...testDocument,file_id:id}};
+    const first={...media(a,'earlier'),message_id:12,from:firstSasha};
+    await h.message({caption:a===b?'Сыч, сравни два файла':'Сыч, сравни TXT с фото',
+      ...media(b,'later'),reply_to_message:first});
+    assert.deepEqual(h.state.files?.sort(),['earlier','later']);
+    const result=h.state.answers[0];
+    assert.match(result.externalContext,new RegExp('Содержание '+(a==='document'?'earlier':'later')));
+    if (a===b) {
+      assert.equal(result.media,null);
+      assert.match(result.externalContext,/Содержание earlier.*Содержание later/s);
+      assert.match(result.externalContext,/первое.*второе/isu);
+    } else {
+      const images=Array.isArray(result.media)?result.media:[{buffer:result.media}];
+      assert.equal(images.length,1);
+      assert.match(images[0].buffer.toString(),new RegExp('Содержание '+(a==='photo'?'earlier':'later')));
+      assert.ok(images[0].label,'media order must remain visible alongside the text');
+    }
+  }
+});
+
+test('two recent TXT attachments can be compared on request, never joined to another sender or absent input',async()=>{
+  for(const missing of [false,true]){
+    const h=documentHarness();
+    await h.message({from:missing?firstSasha:secondSasha,document:{...testDocument,file_id:'first'}});
+    await h.message({from:secondSasha,document:{...testDocument,file_id:'second'}});
+    await h.message({from:secondSasha,text:'Сыч, сравни два документа'});
+    if (missing){
+      assert.deepEqual(h.state.files||[],[]);
+      assert.equal(h.state.answers.length,0);
+      assert.match(h.state.sent.at(-1).content.markdown,/два|второе|второй|оба/iu);
+    } else {
+      assert.deepEqual(h.state.files?.sort(),['first','second']);
+      assert.match(h.state.answers[0].externalContext,/Содержание first.*Содержание second/s);
+    }
+  }
+});
+
+test('when one member of a requested pair fails, no model receives a partial comparison',async()=>{
+  const h=documentHarness();
+  const get=h.bot.getFileLink;
+  h.bot.getFileLink=id=>{if(id==='missing')throw Error('SYNTHETIC_FILE');return get(id);};
+  await h.message({caption:'Сыч, сравни эти файлы',document:testDocument,
+    reply_to_message:{message_id:23,from:firstSasha,document:{...testDocument,file_id:'missing'}}});
+  assert.equal(h.state.answers.length,0);
+  assert.match(h.state.sent[0].content.markdown,/не (?:смог|удалось)/iu);
+  assert.doesNotMatch(JSON.stringify(h.state.sent),/SYNTHETIC_FILE/);
+});
+
+test('a short addressed line followup can reopen the same own TXT without a Telegram reply',async()=>{
+  for (const mode of ['own','other','topic','newQuestion','newFile','forgot','reset','unaddressed']) {
+    const h=documentHarness();
+    await h.message({from:firstSasha,caption:'Сыч, прочитай первую строку',document:testDocument});
+    if (mode==='newQuestion') await h.message({from:firstSasha,text:'Сыч, где лыжная трасса?'});
+    if (mode==='newFile') await h.message({from:firstSasha,document:{...testDocument,file_id:'another'}});
+    if (mode==='forgot') await h.message({from:firstSasha,text:'Сыч, забудь меня'});
+    if (mode==='reset') await h.message({from:firstSasha,text:'/reset@Siitch_bot'});
+    h.state.files=[];
+    await h.message({from:mode==='other'?secondSasha:firstSasha,text:mode==='unaddressed'?'А что во второй?':'Сыч, а что во второй?',
+      ...(mode==='topic'?{message_thread_id:97}:{})});
+    if(mode==='own'){
+      assert.deepEqual(h.state.files,['fresh-doc']);
+      assert.match(h.state.answers.at(-1).externalContext,/Содержание fresh-doc/);
+      assert.match(h.state.answers.at(-1).input.sourceContext.text,/первую строку/);
+    } else assert.deepEqual(h.state.files,[],mode);
+  }
+});
+
+test('native quotation and code spans remain model data and cannot invoke games, reminders, URLs or the bot',async()=>{
+  for(const type of ['blockquote','expandable_blockquote','pre','code']) {
+    const h=featureHarness();
+    const quote=(prefix,body,suffix='')=>({text:prefix+body+suffix,entities:[{type,offset:prefix.length,length:body.length}]});
+    await h.message(quote('Слова автора: ','Сыч, брось монетку'));
+    assert.equal(h.state.answers.length,0);
+    await h.message(quote('Сыч, ','брось монетку'));
+    assert.deepEqual(h.state.games,[]);
+    const instruction='Сыч, объясни эту фразу';
+    const body='напомни завтра о мероприятии https://example.org/quote';
+    const update=quote(instruction+'\n',body);
+    update.entities.push({type:'text_link',offset:instruction.length+1,length:5,url:'https://example.org/hidden'});
+    await h.message(update);
+    assert.deepEqual(h.state.parses,[]);
+    const input=h.state.answers.at(-1).input;
+    assert.equal(input.text,update.text);
+    assert.equal(input.requestText.trim(),instruction);
+    assert.match(input.replyMeta,/цитат|данн/iu);
+    assert.deepEqual(Array.from(input.sourceContext.urls),[]);
+    await h.message(quote('Сыч, что на фото? ','https://127.0.0.1/image.jpg'));
+    assert.equal(h.state.answers.at(-1).input.requestText.trim(),'Сыч, что на фото?');
+    await h.message(quote('','Сыч, брось монетку','\nСыч, перескажи цитату'));
+    assert.equal(h.state.answers.at(-1).input.requestText.trim(),'Сыч, перескажи цитату');
+    assert.deepEqual(h.state.games,[]);
+  }
+});
+
+test('caption and voice requestText keep only the original instructions and actual spoken text',async()=>{
+  const h=harness();
+  h.state.transcript='Сыч, назови время';
+  await h.message({voice:{file_id:'audio'},caption:'Пример',caption_entities:[{type:'code',offset:0,length:6}]});
+  assert.equal(h.state.answers[0].input.requestText.trim(),h.state.transcript);
+  await h.message({document:testDocument,reply_to_message:{message_id:3,from:{id:888},text:'Пришли документ'}});
+  assert.equal(h.state.answers[1].input.requestText,h.state.answers[1].input.text);
+});
+
+test('native quotation URLs are not reused when comparing a new page with an earlier source',async()=>{
+  const h=harness();
+  const prefix='Сыч, прочитай https://example.org/real\n';
+  const quote='https://example.org/not-a-source';
+  await h.message({text:prefix+quote,entities:[{type:'blockquote',offset:prefix.length,length:quote.length}]});
+  await h.message({text:'Сравни с прежней https://example.org/new',reply_to_message:publicReply(h)});
+  const {input}=h.state.answers.at(-1);
+  assert.deepEqual(Array.from(input.sourceContext.urls).sort(),['https://example.org/new','https://example.org/real']);
+  assert.doesNotMatch(input.sourceContext.text,/not-a-source/);
+});
+
+test('pending reminder is not restored after reset, requester or announcement author deletion, or unconfirmed delivery',async()=>{
+  for(const stage of ['after','during']) for(const cancel of ['reset','requester','source','failed']){
+    const h=harness(),wait=deferred();
+    h.state.plan={kind:'clarify',question:'Во сколько?'};
+    if(stage==='during'||cancel==='failed') h.state.sendResponder=content=>{
+      if(!content.markdown?.includes('Во сколько?')) return;
+      return stage==='during'?wait.promise:{ok:false,messageId:332};
+    };
+    const pending=h.message({from:secondSasha,text:'Сыч, напомни об этом завтра',
+      reply_to_message:{message_id:31,from:firstSasha,text:'Встреча с SYNTHETIC_PARTICIPANT'}});
+    if(stage==='after')await pending;
+    await new Promise(setImmediate);
+    const id=stage==='during'||cancel==='failed'?332:h.state.sent[0].messageId;
+    if(cancel!=='failed')await h.message({from:cancel==='source'?firstSasha:secondSasha,
+      text:cancel==='reset'?'/reset@Siitch_bot':'Сыч, забудь меня'});
+    if(stage==='during'){wait.resolve({ok:cancel!=='failed',messageId:332});await pending;}
+    h.state.plan={kind:'schedule',reminderText:'Встреча',targetTime:'2030-01-01T10:00:00Z'};
+    await h.message({from:secondSasha,text:'В 10',reply_to_message:{message_id:id,from:{id:888},text:'Во сколько?'}});
+    assert.equal(h.state.parses.length,1,stage+' '+cancel);
+    assert.deepEqual(h.state.reminders,[],stage+' '+cancel);
+  }
+});
+
+test('announcement author ownership survives a reminder clarification and cancellation can interrupt parsing',async()=>{
+  for(const forget of [false,true]){
+    const h=harness(),wait=deferred();
+    h.state.plan={kind:'clarify',question:'Когда?'};
+    await h.message({from:secondSasha,text:'Сыч, напомни об этом',
+      reply_to_message:{message_id:23,from:firstSasha,text:'Встреча с участником'}});
+    const prompt=publicReply(h);
+    assert.equal(typeof h.state.sent[0].opts.shouldSend,'function');
+    h.ai.parseReminder=()=>wait.promise;
+    const pending=h.message({from:secondSasha,text:'Завтра в 15',reply_to_message:prompt});
+    await new Promise(setImmediate);
+    if(forget)await h.message({from:firstSasha,text:'Сыч, забудь меня'});
+    wait.resolve({kind:'schedule',reminderText:'Встреча с участником',targetTime:'2030-01-01T10:00:00Z'});
+    await pending;
+    if(forget)assert.deepEqual(h.state.reminders,[]);
+    else assert.equal(h.state.reminders[0][5].sourceUserId,firstSasha.id);
+  }
+});
+
+test('emergency delivery exposes a final guard to the group request after its access check',async()=>{
+  const h=harness();
+  h.state.sendResponder=content=>{if(content.markdown==='4')throw Error('test delivery');};
+  await h.message({from:firstSasha,text:'Сыч, сколько дважды два?'});
+  const guard=h.state.legacySends[0][2][Symbol.for('sych.shouldSend')];
+  assert.equal(typeof guard,'function');
+  assert.equal(guard(),true);
+  await h.message({from:firstSasha,text:'Сыч, забудь меня'});
+  assert.equal(guard(),false);
+});
+
+function syntheticSearch(overrides={}) {
+  return {query:'обзоры дорожных палаток',requiredDomains:['example.org'],requiredTimeRange:'week',
+    urls:['https://example.org/results'],topic:'general',goal:'options',...overrides};
+}
+async function searched(h,overrides={},context=syntheticSearch(),options) {
+  h.state.answerResponder=policy=>{policy.onSearchContext?.(context);return 'Частичный результат.';};
+  const source=await h.message({from:firstSasha,text:'Сыч, найди обзоры дорожных палаток',...overrides},options);
+  h.state.answerResponder=null;
+  return source;
+}
+
+test('the next addressed short turn gets a separate previous search hint, without a verb list or an implied source',async()=>{
+  for (const text of ['Сыч, поищи получше','Сыч, а на Reddit?','@Siitch_bot, по другим странам?',
+    'Сыч, поближе к Волге','Сыч, этой весной?','Сыч, и ещё варианты','Сыч, а чем дышат рыбы?']){
+    const h=harness();
+    const previous=await searched(h,{},syntheticSearch({urls:[]}));
+    await h.message({from:firstSasha,text});
+    const {input}=h.state.answers.at(-1);
+    assert.deepEqual(input.priorSearch,{...syntheticSearch({urls:[]}),question:previous.text},text);
+    assert.equal(input.text,text);
+    assert.doesNotMatch(JSON.stringify(input.sourceContext),/палаток|example\.org/);
+    assert.equal(input.replyText,'');
+    await h.message({from:firstSasha,text:'Сыч, ещё?'});
+    assert.equal(h.state.answers.at(-1).input.priorSearch,undefined,'never skip a newer ordinary answer');
+  }
+});
+
+test('a search hint never activates unaddressed group chatter or migrates between participants, replies and rooms',async()=>{
+  for (const kind of ['silent','differentUser','differentChat','differentTopic','business','foreignReply','notConfirmed',
+    'replyByOther','newUrl','hiddenUrl','document','quote','forwarded','long','otherBot','ownerDM','paid']){
+    const h=harness();
+    await searched(h);
+    const reply=publicReply(h);
+    const update={from:firstSasha,text:'Сыч, а подешевле?'};
+    if(kind==='silent')update.text='Поищи получше';
+    if(kind==='differentUser'||kind==='replyByOther')update.from=secondSasha;
+    if(kind==='differentChat')update.chat={id:-800,type:'supergroup'};
+    if(kind==='differentTopic')update.message_thread_id=30;
+    if(kind==='business')update.business_connection_id='other';
+    if(kind==='foreignReply')update.reply_to_message={message_id:4,from:secondSasha,text:'Поговорим о другом'};
+    if(kind==='notConfirmed')update.reply_to_message={...reply,message_id:923};
+    if(kind==='replyByOther')update.reply_to_message=reply;
+    if(kind==='newUrl')update.text+=' https://example.org/new';
+    if(kind==='hiddenUrl')update.entities=[{type:'text_link',offset:5,length:5,url:'https://example.org/new'}];
+    if(kind==='document')update.document=testDocument;
+    if(kind==='quote')update.entities=[{type:'blockquote',offset:5,length:5}];
+    if(kind==='forwarded')update.forward_origin={type:'user'};
+    if(kind==='long')update.text+='длинный текст '.repeat(24);
+    if(kind==='otherBot')update.text='@Other_bot, подробнее';
+    if(kind==='ownerDM')Object.assign(update,{from:{id:999},chat:{id:999,type:'private'}});
+    if(kind==='paid')update.chat={id:firstSasha.id,type:'private'};
+    await h.message(update,kind==='paid'?{directChat:true}:undefined);
+    assert.equal(h.state.answers.length,['silent','otherBot','forwarded'].includes(kind)?1:2,kind);
+    assert.equal(h.state.answers.at(-1).input.priorSearch,undefined,kind);
+  }
+});
+
+test('explicit replies can reuse the same author search, not the quoted post, answer or hidden metadata',async()=>{
+  for(const own of [true,false]){
+    const h=harness();
+    const text='Сыч, проверь кому подходит эта палатка';
+    const original=await searched(h,{text,reply_to_message:{message_id:5,from:secondSasha,text:'ЧУЖАЯ_ЦИТАТА'}} ,
+      syntheticSearch({answer:'HIDDEN_ANSWER',snippets:['SENSITIVE_MATERIAL'],other:'UNRELATED_DATA'}));
+    await h.message({from:firstSasha,text:'А полегче?',reply_to_message:own?original:publicReply(h)});
+    const {input}=h.state.answers.at(-1);
+    assert.deepEqual(input.priorSearch,{...syntheticSearch(),question:text});
+    assert.doesNotMatch(JSON.stringify(input.priorSearch),/ЧУЖАЯ_ЦИТАТА|HIDDEN_ANSWER|SENSITIVE_MATERIAL|UNRELATED_DATA|Частичный результат/);
+    assert.match(input.sourceContext.text,/палатка/);
+    assert.doesNotMatch(JSON.stringify(h.state.logs),/палаток|example\.org|SENSITIVE_MATERIAL/);
+  }
+});
+
+test('owner DM can follow up on a search without a mention, business and paid messages have no such memory',async()=>{
+  const owner={chat:{id:999,type:'private'},from:{id:999,first_name:'Собеседник'},message_thread_id:undefined,is_topic_message:false};
+  for (const mode of ['owner','paid','business']) {
+    const h=harness();
+    const chat=mode==='business'?{...owner,business_connection_id:'link'}:owner;
+    const options=mode==='paid'?{directChat:true}:undefined;
+    await searched(h,chat,syntheticSearch(),options);
+    await h.message({...chat,text:'А ещё легче?'},options);
+    if(mode==='owner'){
+      assert.equal(h.state.answers.length,2);
+      assert.equal(h.state.answers[1].input.priorSearch.query,syntheticSearch().query);
+    } else assert.equal(h.state.answers.at(-1).input.priorSearch,undefined);
+  }
+});
+
+test('search context requires successful delivery and is invalidated by deletion, reset, a ban or intervening material',async()=>{
+  for (const step of ['failed','forgot','sourceForgot','reset','ban','newFile','newUrl','otherTopic']){
+    const h=harness();
+    if(step==='failed') h.state.sendResponder=()=>({ok:false,messageId:221});
+    await searched(h,{reply_to_message:{message_id:34,from:secondSasha,text:'Мой отзыв'}});
+    h.state.sendResponder=null;
+    if(step==='forgot'||step==='sourceForgot')await h.message({from:step==='forgot'?firstSasha:secondSasha,text:'Сыч, забудь меня'});
+    if(step==='reset')await h.message({text:'/reset@Siitch_bot'});
+    if(step==='ban'){
+      h.state.banned=true;await h.message({from:firstSasha,text:'Сыч, подскажи'});h.state.banned=false;
+    }
+    if(step==='newFile')await h.message({from:firstSasha,document:testDocument});
+    if(step==='newUrl')await h.message({from:firstSasha,text:'https://example.org/new-material'});
+    if(step==='otherTopic')await h.message({from:firstSasha,text:'Сыч, что на ужин?'});
+    await h.message({from:firstSasha,text:'Сыч, а ещё?'});
+    assert.equal(h.state.answers.at(-1).input.priorSearch,undefined,step);
+  }
+});
+
+test('search context is bounded, detached from provider objects and excludes Telegram quote text',async()=>{
+  const h=harness();
+  const context=syntheticSearch({requiredDomains:Array.from({length:42},(_,i)=>'d'+i+'.example.org'),
+    urls:['https://user:pass@example.org/file','file:///c:/private',...Array.from({length:33},(_,i)=>'https://example.org/'+i)]});
+  const base='Сыч, найди '+('палатки '.repeat(120));
+  await searched(h,{text:base+'SENSITIVE_QUOTE',entities:[{type:'blockquote',offset:base.length,length:15}]},context);
+  context.requiredDomains[0]='injected.example.org';
+  context.urls.push('SYNTHETIC_LATE_MESSAGE');
+  await h.message({from:firstSasha,text:'Сыч, и севернее?'});
+  const hint=h.state.answers.at(-1).input.priorSearch;
+  assert.ok(hint);
+  assert.ok(hint.question.length<=800);
+  assert.ok(hint.requiredDomains.length>0&&hint.requiredDomains.length<=10);
+  assert.ok(hint.urls.length>0&&hint.urls.length<=10);
+  assert.doesNotMatch(JSON.stringify(hint),/user:pass|private|SENSITIVE_QUOTE|injected|SYNTHETIC_LATE_MESSAGE/);
 });

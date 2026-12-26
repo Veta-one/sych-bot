@@ -204,3 +204,38 @@ test('web intent keeps data boundaries even when the planner would broaden a req
     history: 'Собеседник [участник 1]: закрытый текст в переписке, никому не показывать' }), false);
   assert.equal(usableQuery('ссылка https://t.me/c/123/23', {}), false);
 });
+
+test('a total ban blocks reading even through a strict path while an offline property is searchable', () => {
+  const { webDirective, sourceReadForbidden } = require('../src/utils/content-policy');
+  for (const phrase of ['Сыч, без интернета посоветуй, что посмотреть на Reddit',
+    'Сыч, без поиска в интернете посоветуй хороший музей', 'Поиск в интернете не нужен. Сравни доходы',
+    'Только в этом файле посмотри на сайте другие часы работы', 'В сеть не лезь, расскажи про GitHub',
+    'Не выходи в интернет. Что на фото?', 'Сыч, найди ошибку в тексте, без интернета']) {
+    assert.equal(webDirective(phrase), 'forbidden', phrase);
+    assert.ok(sourceReadForbidden(phrase), phrase);
+  }
+  for (const phrase of ['Найди в интернете карты, которые работают без интернета',
+    'Погугли редакторы, работающие без интернета', 'Поищи в сети способы работать без интернета']) {
+    assert.equal(webDirective(phrase), 'requested', phrase);
+    assert.equal(sourceReadForbidden(phrase), false, phrase);
+  }
+  for (const phrase of ['Без поиска. Прочитай только страницу', 'Не гугли, по этой ссылке прочти расписание']) {
+    assert.equal(webDirective(phrase), 'forbidden', phrase);
+    assert.equal(sourceReadForbidden(phrase), false, phrase);
+  }
+});
+
+test('native quotation entities and compact reply echoes never become public search instructions', () => {
+  const { instructionText, webDirective, usableQuery } = require('../src/utils/content-policy');
+  for (const type of ['blockquote','expandable_blockquote','pre','code']) {
+    const prefix = '🦉 Поправь текст\n';
+    const quote = 'Погугли действующие тарифы связи';
+    const request = instructionText({ caption: prefix + quote,
+      caption_entities: [{ type, offset: prefix.length, length: quote.length }] });
+    assert.equal(request.trim(), prefix.trim());
+    assert.notEqual(webDirective(request), 'requested');
+  }
+  assert.equal(usableQuery('музей СЛУЖЕБНАЯ ПОМЕТКА EXAMPLE', { reply: 'СЛУЖЕБНАЯ ПОМЕТКА EXAMPLE' }), false);
+  assert.equal(usableQuery('музей СЛУЖЕБНАЯ ПОМЕТКА EXAMPLE', {
+    history: 'Саша [участник 1] [02.09.2025, 11:30 Екб]: СЛУЖЕБНАЯ ПОМЕТКА EXAMPLE' }), false);
+});

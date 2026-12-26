@@ -14,6 +14,13 @@ const { collapseHtmlQuotes, collapseMarkdownQuotes, quoteFallback, stripImageMar
 
 const API = `https://api.telegram.org/bot${config.telegramToken}`;
 
+function uncertainDelivery(error) {
+  const data = error.response?.data ?? error.response?.body;
+  const status = error.response?.status ?? error.response?.statusCode;
+  return !strictRejection(data, status) && Boolean(error.isAxiosError || error.request || error.response
+    || ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_NETWORK', 'ERR_BAD_RESPONSE', 'EFATAL'].includes(error.code));
+}
+
 async function postRich(bot, url, payload, options, shouldSend) {
   const chatId = payload.chat_id;
   const groupCheck = Number(chatId) < 0 && typeof bot.requireGroupAccess === 'function';
@@ -25,9 +32,7 @@ async function postRich(bot, url, payload, options, shouldSend) {
   try {
     return await axios.post(url, payload, options);
   } catch (error) {
-    const ambiguous = !strictRejection(error.response?.data, error.response?.status)
-      && (error.isAxiosError === true || error.request || error.response
-        || ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_NETWORK', 'ERR_BAD_RESPONSE'].includes(error.code));
+    const ambiguous = uncertainDelivery(error);
     if (payload.rich_message && withoutRichImages(payload.rich_message) !== payload.rich_message && ambiguous) {
       throw photoRecoveryStopped();
     }
@@ -51,7 +56,9 @@ async function postRich(bot, url, payload, options, shouldSend) {
       console.log(`[RICH MEDIA] restored=explicit photos=${explicit.media.length}`);
       return response;
     } catch (retryError) {
+      if (retryError.code === 'STRICT_DELIVERY_CANCELLED') throw retryError;
       if (!confirmedPhotoRejection(retryError)) throw photoRecoveryStopped();
+      checkStrictDelivery(shouldSend);
       const prepared = await uploadedPhotos(payload.rich_message);
       if (!prepared) throw retryError;
       const multipart = multipartPhotos(payload, prepared);
@@ -61,7 +68,7 @@ async function postRich(bot, url, payload, options, shouldSend) {
         console.log(`[RICH MEDIA] restored=upload photos=${prepared.photos.length}`);
         return response;
       } catch (uploadError) {
-        if (confirmedPhotoRejection(uploadError)) throw uploadError;
+        if (uploadError.code === 'STRICT_DELIVERY_CANCELLED' || confirmedPhotoRejection(uploadError)) throw uploadError;
         throw photoRecoveryStopped();
       }
     }
@@ -386,6 +393,25 @@ async function sendRich(bot, chatId, content, opts = {}) {
   // accidentally select the ordinary public delivery path.
   if (opts && typeof opts === 'object' && 'ephemeral' in opts) return sendEphemeralRich(bot, chatId, content, opts);
   if (opts.strictDelivery === true) return sendStrictRich(bot, chatId, content, opts);
+  try {
+    checkStrictDelivery(opts.shouldSend);
+    return await sendOrdinaryRich(bot, chatId, content, opts);
+  } catch (error) {
+    if (error.code === 'STRICT_DELIVERY_CANCELLED') return { ok: false, cancelled: true };
+    if (uncertainDelivery(error)) throw photoRecoveryStopped();
+    throw error;
+  }
+}
+
+// Never follow an unconfirmed send with a duplicate. Plain formatting
+// fallbacks remain available after an explicit Telegram rejection.
+function stopOnLostDelivery(error) {
+  if (error.code === 'STRICT_DELIVERY_CANCELLED' || error.code === 'RICH_DELIVERY_UNCONFIRMED') throw error;
+  if (uncertainDelivery(error)) throw photoRecoveryStopped();
+}
+
+async function sendOrdinaryRich(bot, chatId, content, opts) {
+  const { shouldSend } = opts;
   const rich = {};
   if (content.html != null) rich.html = collapseHtmlQuotes(content.html);
   else if (content.markdown != null) rich.markdown = collapseMarkdownQuotes(content.markdown);
@@ -403,10 +429,11 @@ async function sendRich(bot, chatId, content, opts = {}) {
   // proxy:false — чтобы axios шёл напрямую (как node-telegram-bot-api), игнорируя
   // переменные окружения HTTP(S)_PROXY (иначе локальный прокси ломает запрос).
   try {
-    const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: rich, ...extra }, { proxy: false });
+    const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: rich, ...extra }, { proxy: false, timeout: 12000 }, shouldSend);
     return { ok: true, mode: 'rich', messageId: response.data?.result?.message_id };
   } catch (e) {
-    if (e.code === 'RICH_DELIVERY_UNCONFIRMED') throw e;
+    stopOnLostDelivery(e);
+    checkStrictDelivery(shouldSend);
     const desc = e.response?.data?.description || e.message;
 
     // Если rich упал из-за медиа (битый URL картинки) — пробуем ещё раз БЕЗ картинок,
@@ -415,13 +442,13 @@ async function sendRich(bot, chatId, content, opts = {}) {
     const textOnly = withoutRichImages(rich);
     if (textOnly !== rich && richImageRejected(desc)) {
       try {
-        const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: textOnly, ...extra }, { proxy: false });
-        console.error(`[RICH] медиа не прошло, отправил без картинок: ${desc}`);
+        const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: textOnly, ...extra }, { proxy: false, timeout: 12000 }, shouldSend);
+        console.error('[RICH] MEDIA_REJECTED');
         return { ok: true, mode: 'rich-noimg', messageId: response.data?.result?.message_id };
-      } catch (_) { /* падаем в общий фоллбэк ниже */ }
+      } catch (error) { stopOnLostDelivery(error); }
     }
 
-    console.error(`[RICH] sendRichMessage упал, фоллбэк в текст: ${desc}`);
+    console.error('[RICH] TEXT_FALLBACK');
 
     // 2) Фоллбэк — обычный sendMessage
     const legacy = { link_preview_options: { is_disabled: true } };
@@ -437,35 +464,41 @@ async function sendRich(bot, chatId, content, opts = {}) {
     if (opts.silent) legacy.disable_notification = true;
 
     // Для markdown-контента пробуем сохранить разметку (legacy Markdown), иначе плейн.
+    const sendChunk = (text, options) => {
+      checkStrictDelivery(shouldSend);
+      if (shouldSend) options[Symbol.for('sych.shouldSend')] = shouldSend;
+      return bot.sendMessage(chatId, text, options);
+    };
     let messageId;
     const quotedChunks = content.fallback == null ? quoteFallback(textOnly) : null;
     if (quotedChunks) {
       for (const chunk of quotedChunks) {
-        const sent = await bot.sendMessage(chatId, chunk.text, { ...legacy, entities: chunk.entities });
+        const sent = await sendChunk(chunk.text, { ...legacy, entities: chunk.entities });
         messageId ||= sent.message_id;
       }
-      return { ok: true, mode: 'fallback', error: desc, messageId };
+      return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
     }
     if (content.markdown != null && content.fallback == null) {
       for (const chunk of splitChunks(textOnly.markdown)) {
         try {
-          const sent = await bot.sendMessage(chatId, chunk, { ...legacy, parse_mode: 'Markdown' });
+          const sent = await sendChunk(chunk, { ...legacy, parse_mode: 'Markdown' });
           messageId ||= sent.message_id;
-        } catch (_) {
-          const sent = await bot.sendMessage(chatId, chunk, legacy); // совсем сырой текст
+        } catch (error) {
+          stopOnLostDelivery(error);
+          const sent = await sendChunk(chunk, legacy); // совсем сырой текст
           messageId ||= sent.message_id;
         }
       }
-      return { ok: true, mode: 'fallback', error: desc, messageId };
+      return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
     }
 
     const plain = content.fallback != null ? content.fallback
       : textOnly.markdown ?? htmlToPlain(textOnly.html);
     for (const chunk of splitChunks(plain)) {
-      const sent = await bot.sendMessage(chatId, chunk, legacy);
+      const sent = await sendChunk(chunk, legacy);
       messageId ||= sent.message_id;
     }
-    return { ok: true, mode: 'fallback', error: desc, messageId };
+    return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
   }
 }
 

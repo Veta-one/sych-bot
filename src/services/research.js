@@ -88,6 +88,58 @@ function renderFoundSources(result, { open = false, intro = '' } = {}) {
   return `<details${open ? ' open' : ''}><summary>Источники</summary>${lead}<ol>${items.join('')}</ol></details>`;
 }
 
+// In a list of alternatives, only application-provided Markdown may introduce
+// a link. Discard unsafe labels/notes rather than retaining a misleading fragment.
+function optionText(value) {
+  if (typeof value !== 'string') return '';
+  const text = sourceTitle(value.normalize('NFKC').replace(/\|/g, '·'));
+  if (/[<>\[\]\\*_\x60@]|&(?:#\d+|#x[\da-f]+|[a-z]+);|\b[SI]\d+\b/iu.test(text)
+    || /\/\/|(?:https?|ftp|tg|mailto|javascript):|[\p{L}\d-]\.\p{L}{2,}|\b(?:\d+\.){3}\d+\b/iu.test(text)) return '';
+  return text;
+}
+
+function renderSourceOptions(result, { options, limit = 3, previousUrls = [] } = {}) {
+  const eligible = new Map();
+  for (const row of Array.isArray(result?.foundSources) ? result.foundSources : []) {
+    const url = publicUrl(row?.url);
+    if (!url || typeof row.id !== 'string' || !/^S[1-9]\d*$/.test(row.id) || eligible.has(row.id)) continue;
+    if (['out_of_scope', 'limit', 'pending', 'unavailable'].includes(row.readStatus)
+      || (row.supplied && row.readStatus !== 'read')) continue;
+    eligible.set(row.id, { row, url, key: sourceKey(url) });
+  }
+  const choices = [];
+  for (const item of Array.isArray(options) ? options : []) {
+    const candidate = eligible.get(item?.id);
+    if (candidate) choices.push({ ...candidate, note: optionText(item.note) });
+  }
+  if (!choices.length) {
+    const seen = new Set((Array.isArray(previousUrls) ? previousUrls : []).map(publicUrl).filter(Boolean).map(sourceKey));
+    choices.push(...[...eligible.values()].sort((a, b) => Number(seen.has(a.key)) - Number(seen.has(b.key))));
+  }
+  const used = new Set();
+  const count = Number.isFinite(limit) ? Math.floor(limit) : 3;
+  const lines = [];
+  for (const { row, url, key, note } of choices) {
+    if (lines.length >= count) break;
+    if (used.has(key)) continue;
+    const domain = new URL(url).hostname;
+    const title = optionText(row.title);
+    const label = title ? title + ' · ' + domain : domain;
+    const published = optionText(row.publishedAt);
+    const date = Number.isFinite(Date.parse(published)) ? published : '';
+    // Keep links visible in both rich and legacy Markdown. Never split a URL
+    // when an unusually long address would cross the text fallback boundary.
+    let line = (lines.length + 1) + '. [' + label + '](' + markdownUrl(url) + ')';
+    if (date) line += ' · ' + date;
+    if (row.periodUnverified) line += date ? ' · период не подтверждён' : ' · дата публикации не подтверждена';
+    if (note) line += '\n   ' + note;
+    if (lines.join('\n').length + line.length + 1 > 3800) continue;
+    lines.push(line);
+    used.add(key);
+  }
+  return lines.join('\n');
+}
+
 // A successful answer cites only selected or inline sources, not every hit.
 // Failure and links-only paths still show all collected materials with their status.
 function citedSources(result, answerText, sourceIds) {
@@ -891,5 +943,5 @@ function conservativeAnswer(result) {
 
 module.exports = { publicUrl, requestedUrls, sourceCoverageNote, pageExcerpt, normalizeSources, validateReview, reviewPrompt, research, evidenceContext, lookupAnswer,
   reviewShapeValid, answerAuditPrompt, shortResearchAnswer, conservativeAnswer, renderFoundSources, renderResearchImages, withoutResearchMedia, citedProviderSources, boundedSources, boundedQuestion,
-  writerExcerpt, citedSources, exactPostUrls, postKey,
+  writerExcerpt, citedSources, exactPostUrls, postKey, renderSourceOptions,
   REVIEW_TIMEOUT_MS, RESEARCH_TIMEOUT_MS, SOURCE_TEXT_MAX_CHARS, PAGE_MAX_CHARS, SNIPPET_MAX_CHARS, QUESTION_MAX_CHARS };

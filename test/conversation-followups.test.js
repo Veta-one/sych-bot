@@ -312,3 +312,41 @@ test('URL images use the validated address in the real socket lookup and never f
     await assert.rejects(fetch(entry),/IMAGE_/);
   }
 });
+
+test('implicit line followups have the short file TTL even when explicit answer links remain valid',()=>{
+  let now=1000;
+  const f=new ConversationFollowups({now:()=>now});
+  const first=question({text:'Сыч, прочитай первую строку',message_id:7});
+  const pointer={kind:'document',id:'file',owner:String(first.from.id),messageId:'7'};
+  const token=f.begin(first,123,{botId:888});
+  token.attachments=[pointer];
+  f.confirm(token,17);f.finish(token);
+  f.rememberFile(first,123,pointer);
+  const next=question({text:'Сыч, а что во второй?',message_id:19});
+  assert.equal(f.getFileSource(next,123)?.sourceId,'7');
+  assert.equal(f.getFileSource({...next,text:'Сыч, а что во второй лиге?'},123),null);
+  assert.equal(f.getFileSource({...next,from:{id:12345}},123),null);
+  assert.equal(f.getFileSource({...next,business_connection_id:'B'},123),null);
+  assert.equal(f.getFileSource(next,124),null);
+  now+=90000;
+  assert.equal(f.getFileSource(next,123),null);
+  assert.ok(f.get(reply(first),123));
+});
+
+test('a compact search hint is available only after delivery and expires with the scoped answer',()=>{
+  let now=1000;
+  const f=new ConversationFollowups({now:()=>now});
+  const first=question({chat:{id:-100,type:'supergroup'},text:'Сыч, какая палатка легче?'});
+  const next=question({...first,message_id:15,text:'Сыч, и на ветру?'});
+  const token=f.begin(first,123,{botId:888});
+  const search={query:'лёгкие туристические палатки',goal:'answer',urls:[]};
+  const hint=()=>f.priorSearch(next,123,{botId:888});
+  assert.equal(hint(),undefined);
+  assert.equal(f.confirm(token,0,{search}),false);
+  assert.equal(hint(),undefined);
+  assert.ok(f.confirm(token,33,{search,requestText:first.text}));
+  f.finish(token);
+  assert.equal(hint().query,search.query);
+  now+=5*60*1000;
+  assert.equal(hint(),undefined);
+});

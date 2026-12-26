@@ -7,6 +7,15 @@ const debounce = require('lodash.debounce');
 const MAX_RELATIONSHIP_EVENTS = 256;
 const validMessageId = value => Number.isSafeInteger(value) && value > 0;
 
+function removeUserReminders(data, targetId) {
+  const reminders = data.reminders || [];
+  // Old entries only identify the requester. Do not infer the author from text.
+  const keep = reminders.filter(task => String(task.userId) !== targetId
+    && (task.sourceUserId == null || String(task.sourceUserId) !== targetId));
+  if (keep.length !== reminders.length) data.reminders = keep;
+  return reminders.length - keep.length;
+}
+
 function cloneDefault(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -209,7 +218,8 @@ class StorageService {
 
   // === НАПОМИНАЛКИ (Новые методы) ===
 
-  addReminder(chatId, userId, username, timeIso, text, { threadId = null, businessId = null, sourceMessageId = null } = {}) {
+  addReminder(chatId, userId, username, timeIso, text,
+    { threadId = null, businessId = null, sourceMessageId = null, sourceUserId = null } = {}) {
     if (!Number.isFinite(Date.parse(timeIso)) || Date.parse(timeIso) <= Date.now()) throw new Error('Некорректное время напоминания');
     if (!this.data.reminders) this.data.reminders = [];
     
@@ -221,6 +231,7 @@ class StorageService {
         threadId,
         businessId,
         sourceMessageId,
+        ...(sourceUserId != null ? { sourceUserId } : {}),
         time: timeIso, // Время срабатывания (ISO string)
         text: text
     });
@@ -727,6 +738,9 @@ class StorageService {
 
   async forgetUser(userId, username = '') {
     const targetId = String(userId);
+    // A delivery may be waiting for Telegram while the profile queue is busy.
+    // Revoke its task now and check again before persisting the deletion.
+    let remindersRemoved = removeUserReminders(this.data, targetId);
     const normalizedUsername = String(username || '').replace(/^@/, '').toLowerCase();
     const affectedChatIds = new Set();
     const usernamesToRemove = new Set(normalizedUsername ? [normalizedUsername] : []);
@@ -754,7 +768,6 @@ class StorageService {
     this.profileUpdateQueue = this.profileUpdateQueue.then(() => {
       let profilesRemoved = 0;
       let chatReferencesRemoved = 0;
-      let remindersRemoved = 0;
       let instructionsRemoved = 0;
       let chatProfilesReset = 0;
       let backupsScrubbed = 0;
@@ -800,10 +813,7 @@ class StorageService {
         }
       }
 
-      const beforeReminders = (this.data.reminders || []).length;
-      this.data.reminders = (this.data.reminders || [])
-        .filter(reminder => String(reminder.userId) !== targetId);
-      remindersRemoved = beforeReminders - this.data.reminders.length;
+      remindersRemoved += removeUserReminders(this.data, targetId);
 
       if (usernamesToRemove.size > 0 && fs.existsSync(this.paths.instructions)) {
         const instructions = this._readJson(this.paths.instructions, {}, 'instructions.json');
@@ -912,10 +922,7 @@ class StorageService {
             snapshotAffectedChats.add(String(chatId));
             dbChanged = true;
           }
-          const remindersBefore = (data.reminders || []).length;
-          data.reminders = (data.reminders || [])
-            .filter(reminder => String(reminder.userId) !== targetId);
-          if (data.reminders.length !== remindersBefore) dbChanged = true;
+          if (removeUserReminders(data, targetId)) dbChanged = true;
           if (dbChanged) {
             atomicWriteJsonSync(dbPath, data);
             changed = true;

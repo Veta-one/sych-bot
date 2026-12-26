@@ -69,7 +69,7 @@ class ConversationHistory {
     return meta.join('\n');
   }
 
-  add(room, { sender, text, relatedUserId, messageId, date, isForwarded, sourceUserIds }) {
+  add(room, { sender, text, relatedUserId, messageId, date, isForwarded, sourceUserIds, historyUserIds }) {
     const userId = String(sender.id);
     const name = this.label(room,sender);
     const entry = {
@@ -77,7 +77,7 @@ class ConversationHistory {
       name, role: name + (isForwarded ? ' [пересланное сообщение, автор отдельно не установлен]' : '') + timestamp(date),
       text: String(text || ''), userId, relatedUserId: relatedUserId == null ? null : String(relatedUserId),
       messageId: messageId == null ? null : String(messageId),
-      sourceUserIds: sourceUserIds || [],
+      sourceUserIds: sourceUserIds || [], historyUserIds: historyUserIds || [],
     };
     room.entries.push(entry);
     if (room.entries.length > this.contextSize) room.entries.shift();
@@ -106,16 +106,18 @@ class ConversationHistory {
       const anchor = previous.findLast(entry => entry.userId === current.userId);
       if (anchor) selected.splice(0, 1, anchor);
     }
-    // Only the two display fields leave this module, not cache keys or IDs.
-    if (token) token.historyUserIds = [...new Set(selected.flatMap(entry =>
-      [entry.userId,entry.relatedUserId,...entry.sourceUserIds]).filter(Boolean))];
+    // Keep direct readers separate from explicit sources. Inheriting history
+    // recursively via every visible answer would link the entire room forever.
+    if (token) token.historyUserIds = [...new Set([...(token.historyUserIds || []),
+      ...selected.flatMap(entry => [entry.userId,entry.relatedUserId,...entry.sourceUserIds]).filter(Boolean)])];
     return selected.map(({role,text}) => ({role,text}));
   }
 
   forgetUser(userId) {
     const id = String(userId);
     for (const room of this.rooms.values()) {
-      room.entries = room.entries.filter(e => e.userId !== id && e.relatedUserId !== id && !e.sourceUserIds.includes(id));
+      room.entries = room.entries.filter(e => e.userId !== id && e.relatedUserId !== id
+        && !e.sourceUserIds.includes(id) && !e.historyUserIds.includes(id));
       room.labels.delete(id);
     }
   }

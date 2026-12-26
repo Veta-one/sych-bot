@@ -73,6 +73,49 @@ test('forgetting removes quoted profile evidence from live data and backup snaps
   }
 });
 
+test('forget scrubs reminders by quoted author across live memory, restart and backups', async () => {
+  const dataDir = makeTempDir('sych-reminder-forget-');
+  const storage = new StorageService({ dataDir });
+  const time = new Date(Date.now() + 60000).toISOString();
+  storage.addReminder(-100, 77, 'Requester', time, 'synthetic-quote', { sourceUserId: 42, sourceMessageId: 11 });
+  storage.addReminder(-200, 42, 'Author', time, 'own request', { sourceUserId: 77 });
+  storage.addReminder(-200, 77, 'Requester', time, 'synthetic-quote', { sourceUserId: 99 });
+  storage.data.reminders.push({ id: 123, userId: 77, text: 'synthetic-quote' });
+  storage.forceSave();
+  assert.ok(storage.backupNow());
+  const result = await storage.forgetUser('42');
+  assert.equal(result.remindersRemoved, 2);
+  const check = reminders => {
+    assert.equal(reminders.length, 2);
+    assert.equal(reminders[0].sourceUserId, 99);
+    assert.equal(reminders[1].id, 123, 'legacy reminder without an author stays untouched');
+  };
+  check(storage.data.reminders);
+  check(new StorageService({ dataDir }).data.reminders);
+  for (const backupName of fs.readdirSync(storage.paths.backups)) {
+    const file = path.join(storage.paths.backups, backupName, 'db.json');
+    check(JSON.parse(fs.readFileSync(file, 'utf8')).reminders);
+  }
+});
+
+test('forget cancels a due reminder immediately even while the profile queue is waiting', async () => {
+  const storage = new StorageService({ dataDir: makeTempDir('sych-reminder-held-') });
+  const time = new Date(Date.now() - 60000).toISOString();
+  storage.data.reminders = [
+    { id: 1, userId: 77, sourceUserId: '42', time },
+    { id: 2, userId: 42, time },
+    { id: 3, userId: 77, time },
+  ];
+  let release;
+  storage.profileUpdateQueue = new Promise(resolve => { release = resolve; });
+  const forgetting = storage.forgetUser(42);
+  const due = storage.getPendingReminders();
+  release();
+  const result = await forgetting;
+  assert.deepEqual(due.map(task => task.id), [3]);
+  assert.equal(result.remindersRemoved, 2);
+});
+
 test('zero relationship stays zero on a neutral update and rises by only one on a positive update', () => {
   const storage = new StorageService({ dataDir: makeTempDir('sych-profile-zero-') });
   storage.profiles = { '-100': { 42: { relationship: 0 } } };
