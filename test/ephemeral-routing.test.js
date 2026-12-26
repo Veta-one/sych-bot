@@ -34,7 +34,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function harness({ answer, send, download, publish, now, answerTimeoutMs, integration = false } = {}) {
+function harness({ answer, send, download, publish, now, answerTimeoutMs, integration = false, realPublication = false } = {}) {
   const state = { sent: [], answers: [], downloads: [], files: [], publicEffects: [],
     moderation: [], saves: 0, muted: new Set(), topicMuted: new Set(), banned: new Map(),
     publications: [], publicRecorded: [], events: [], instructionReads: 0, profileReads: [] };
@@ -111,9 +111,9 @@ function harness({ answer, send, download, publish, now, answerTimeoutMs, integr
     setMessageReaction: async (...args) => { record('setMessageReaction')(...args); },
     leaveChat: async (...args) => { record('leaveChat')(...args); },
   };
-  const publishMessage = async (botInstance, msg, text, target) => {
+  const publishMessage = async (botInstance, msg, text, target, shouldSend) => {
     state.events.push('publish');
-    const call = { bot: botInstance, msg, text, target, private: isPrivateWork() };
+    const call = { bot: botInstance, msg, text, target, shouldSend, private: isPrivateWork() };
     state.publications.push(call);
     return publish ? publish(call) : { messageId: ++nextId, text };
   };
@@ -137,8 +137,8 @@ function harness({ answer, send, download, publish, now, answerTimeoutMs, integr
       '../utils/reminders': require('../src/utils/reminders'), '../services/documents': {},
       '../utils/conversation-followups': require('../src/utils/conversation-followups'),
       '../utils/auto-tldr': require('../src/utils/auto-tldr'),
-      '../services/publication': { createPublication: (botInstance, msg, target) => ({
-        send: text => publishMessage(botInstance, msg, text, target),
+      '../services/publication': realPublication ? require('../src/services/publication') : { createPublication: (botInstance, msg, target) => ({
+        send: (text,shouldSend) => publishMessage(botInstance, msg, text, target,shouldSend),
       }) },
     };
     const box = { exports: {} };
@@ -1133,4 +1133,111 @@ test('quoted hidden content cannot select a public command, attach a URL or requ
   assert.equal(h.state.answers.length, 1);
   assert.equal(h.state.publications.length, 1);
   assert.equal(h.state.publications[0].target, null);
+});
+
+const saySource = { message_id: 12, message_thread_id: 184, from: { id: OTHER }, text: 'synthetic public source' };
+const sayRequest = { text: '/say поддержи автора', reply_to_message: saySource };
+const sayMarker = 'SYNTHETIC_LATE_COMPOSITION';
+
+async function interruptSay(h, action) {
+  if (action === 'chat') await h.process({ text:'/mute' });
+  else if (action === 'topic') h.state.topicMuted.add(CHAT + ':184');
+  else await h.process({ message_id:20, ephemeral_message_id:undefined, message_thread_id:184,
+    from:{id:action === 'source' ? OTHER : OWNER}, text:action === 'reset' ? '/reset@Siitch_bot' : '/forget_me@Siitch_bot' });
+}
+
+async function assertNoLateComposition(h, action) {
+  h.state.muted.clear();
+  h.state.topicMuted.clear();
+  await h.process({ ephemeral_message_id:undefined, message_id:30, message_thread_id:184, text:'Сыч, продолжим' });
+  assert.equal(h.state.answers.at(-1).private,false);
+  assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/SYNTHETIC_LATE_COMPOSITION/,action);
+}
+
+test('say passes a live guard through the production publisher to the last SDK access check',async()=>{
+  for (const action of ['chat','topic','reset','owner','source']) {
+    const access=deferred(), delivered=[];
+    const h=harness({integration:true,realPublication:true,answer:call=>call.private?sayMarker:'ok'});
+    let options;
+    h.bot.sendMessage=async (chat,text,opts)=>{
+      options=opts;
+      await access.promise;
+      const guard=opts[Symbol.for('sych.shouldSend')];
+      if (guard && guard()!==true) throw Object.assign(Error('cancelled'),{code:'STRICT_DELIVERY_CANCELLED'});
+      delivered.push({chat,text});
+      return {message_id:701};
+    };
+    const pending=h.process(sayRequest);
+    await new Promise(setImmediate);
+    assert.ok(options,action);
+    await interruptSay(h,action);
+    access.resolve();
+    await pending;
+    assert.deepEqual(delivered,[],action);
+    assert.equal(typeof options[Symbol.for('sych.shouldSend')],'function');
+    assert.match(h.state.sent.at(-1).content.markdown,/отмен/iu);
+    assert.equal(h.state.sent.at(-1).opts.ephemeral.receiverUserId,OWNER);
+    await assertNoLateComposition(h,action);
+  }
+});
+
+test('confirmed say in transport during a mute, reset or deletion cannot repopulate public history',async()=>{
+  for(const action of ['chat','topic','reset','owner','source']) {
+    const telegram=deferred();
+    const h=harness({integration:true,realPublication:true,answer:call=>call.private?sayMarker:'ok'});
+    let sent=0;
+    h.bot.sendMessage=async()=>{sent++;return telegram.promise;};
+    const pending=h.process(sayRequest);
+    await new Promise(setImmediate);
+    assert.equal(sent,1);
+    await interruptSay(h,action);
+    telegram.resolve({message_id:702});
+    await pending;
+    assert.equal(sent,1);
+    await assertNoLateComposition(h,action);
+  }
+});
+
+test('forgetting the replied author during generation prevents a say even without an explicit mention',async()=>{
+  const answer=deferred();
+  const h=harness({answer:()=>answer.promise});
+  const pending=h.handle(sayRequest);
+  await new Promise(setImmediate);
+  h.handler.forgetUser(OTHER);
+  answer.resolve(sayMarker);
+  await pending;
+  assert.equal(h.state.publications.length,0);
+  assert.deepEqual(h.state.publicRecorded,[]);
+  assertPrivateOnly(h.state);
+});
+
+test('forgetting the source or requester also removes a previously confirmed say from public history',async()=>{
+  for(const action of ['source','owner']){
+    const h=harness({integration:true,realPublication:true,answer:call=>call.private?sayMarker:'ok'});
+    h.bot.sendMessage=async()=>({message_id:703});
+    await h.process(sayRequest);
+    await h.process({text:'/ask проверь контекст',message_thread_id:184});
+    assert.match(JSON.stringify(h.state.answers.at(-1).history),/SYNTHETIC_LATE_COMPOSITION/);
+    await interruptSay(h,action);
+    await assertNoLateComposition(h,action);
+  }
+});
+
+test('a late group access check cannot revive a say after the delivery window',async()=>{
+  let now=1000;
+  let guard;
+  const checks=[];
+  const h=harness({now:()=>now,publish:async call=>{
+    guard=call.shouldSend;
+    checks.push(guard());
+    now+=15001;
+    checks.push(guard());
+    throw Object.assign(Error('cancelled'),{code:'PUBLICATION_CANCELLED'});
+  }});
+  await h.handle(sayRequest);
+  assert.equal(typeof guard,'function');
+  assert.deepEqual(checks,[true,false]);
+  assert.equal(guard(),false);
+  assert.deepEqual(h.state.publicRecorded,[]);
+  assertPrivateOnly(h.state);
 });

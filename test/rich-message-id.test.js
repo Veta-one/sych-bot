@@ -14,7 +14,7 @@ test('clarifications can be replied to after rich, image-retry and legacy delive
       require: name => name === 'axios' ? { post: async () => {
         calls++;
         if (mode === 'fallback' || (mode === 'rich-noimg' && calls === 1)) throw new Error('RICH_MESSAGE media failed');
-        return { data: { result: { message_id: 123 } } };
+        return { status: 200, data: { ok: true, result: { message_id: 123 } } };
       } } : name === '../config' ? { telegramToken: 'test' } : name === './quotes' ? require('../src/utils/quotes') : { selectVoiceSummary() {} },
     });
     const result = await box.exports.sendRich({ sendMessage: async () => ({ message_id: 456 }) }, 1,
@@ -421,4 +421,35 @@ test('connection loss after an ordinary Telegram send never retries the same ans
     assert.equal(legacy, stage === 'legacy' ? 1 : 0);
     assert.equal(posts, stage === 'image' ? 2 : 1);
   }
+});
+
+test('ordinary delivery checks positive Telegram IDs even for a resolved HTTP request', async () => {
+  for (const data of [{ ok: false, error_code: 400, description: 'rejected' }, { ok: true }, { ok: true, result: { message_id: -1 } }]) {
+    const t = ordinaryTransport(async () => ({ status: 200, data }), async () => assert.fail('Unexpected retry'));
+    const send = t.send({ markdown: 'напоминание' }, () => true);
+    if (!data.ok) {
+      const result = await send;
+      assert.equal(result.ok, false);
+      assert.equal(result.rejected, true);
+    } else await assert.rejects(send, { code: 'RICH_DELIVERY_UNCONFIRMED' });
+  }
+});
+
+test('partial SDK fallback must not restart delivery from the first accepted chunk', async () => {
+  for (const content of [{ markdown: 'A'.repeat(4000) + 'B'.repeat(500) },
+    { html: 'Текст', fallback: 'A'.repeat(4000) + 'B'.repeat(500) },
+    { html: '<blockquote expandable>' + 'A'.repeat(4000) + 'B'.repeat(500) + '</blockquote>' }]) {
+    const sent = [];
+    const t = ordinaryTransport(async () => { throw Error('Rejected'); }, async (_, body) => {
+      sent.push(body);
+      if (sent.length === 1) return { message_id: 7 };
+      throw Error('Rejected');
+    });
+    await assert.rejects(t.send(content, () => true), { code: 'RICH_DELIVERY_UNCONFIRMED' });
+    assert.equal(sent.filter(s => s.startsWith('A'.repeat(500))).length, 1);
+  }
+  let sdkCalls = 0;
+  const missing = ordinaryTransport(async () => { throw Error('Rejected'); }, async () => { sdkCalls++; return {}; });
+  await assert.rejects(missing.send({ markdown: 'Текст' }, () => true), { code: 'RICH_DELIVERY_UNCONFIRMED' });
+  assert.equal(sdkCalls, 1);
 });

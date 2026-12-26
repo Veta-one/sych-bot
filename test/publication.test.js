@@ -178,3 +178,26 @@ test('failed or unconfirmed public delivery never retries or falls back to anoth
     assert.equal(h.calls.length, 1, 'uncertain delivery must not create a duplicate public message');
   }
 });
+
+test('publication passes its non-serializable guard to the group SDK and never retries a late cancellation',async()=>{
+  let active=true;
+  const guard=()=>active;
+  const h=harness(async (_chat,_text,options)=>{
+    active=false;
+    const finalCheck=options[Symbol.for('sych.shouldSend')];
+    if (finalCheck && !finalCheck()) throw Object.assign(Error('private detail'),{code:'STRICT_DELIVERY_CANCELLED'});
+    return {message_id:123};
+  });
+  await assert.rejects(createPublication(h.bot,message()).send('ordinary reply',guard),{code:'PUBLICATION_CANCELLED'});
+  assert.equal(h.calls.length,1);
+  assert.equal(h.calls[0][2][Symbol.for('sych.shouldSend')],guard);
+  assert.doesNotMatch(JSON.stringify(h.calls[0][2]),/sych\.shouldSend|private detail/);
+});
+
+test('an already-invalid guard fails closed before invoking the publication transport',async()=>{
+  for(const guard of [()=>false,()=>undefined,()=>{throw Error('private detail');},false]){
+    const h=harness();
+    await assert.rejects(createPublication(h.bot,message()).send('ordinary reply',guard),{code:'PUBLICATION_CANCELLED'});
+    assert.equal(h.calls.length,0);
+  }
+});

@@ -1504,7 +1504,7 @@ test('web outage after a successful search reports the problem outside the sourc
   ai.groupModel = { generateContent: async () => { throw Error('ETIMEDOUT'); } };
   const result = await ask('Когда релиз?');
   assert.match(result, /example.org/);
-  assert.ok(result.indexOf('<details') > 15);
+  assert.ok(result.indexOf('https://example.org') > 15);
   assert.doesNotMatch(result, /ETIMEDOUT|Kazakhstan is supported/);
 });
 
@@ -2141,4 +2141,83 @@ test('a refinement can override a premature direct reply using a prior query, wi
   assert.doesNotMatch(result, /памяти/);
   assert.equal(stats.searches.length, 1);
   assert.equal(calls.length, 2);
+});
+
+test('search correction does not ignore a network ban expressed before a second request', async () => {
+  for (const text of ['Сыч, не надо искать в интернете, посоветуй хороший музей',
+    'Сыч, интернет не используй, посоветуй что посмотреть на Reddit',
+    'Не нужно использовать сеть, подбери что-нибудь в интернете по памяти']) {
+    const { ask, stats } = groupScenario({ action: 'reply', web: 'forbidden', localOnly: true, answer: 'По памяти.' },
+      { query: 'alternative' });
+    await ask(text, { replyText: 'https://example.org/previous' });
+    assert.equal(stats.reads.length + stats.searches.length, 0, text);
+  }
+});
+
+test('sensitive quotes stay private regardless of length, including in the correction and classic paths', async () => {
+  for (const quote of ['СЕКРЕТ ALBATROS', 'ЛИЧНО ИВАНОВУ', 'пароль abc', 'секретный ключ']) {
+    for (const policy of [{ groupChat: true }, { groupChat: false, ownerChat: true }, { groupChat: false }]) {
+      const query = 'музей ' + quote;
+      const { ask, ai, stats } = groupScenario({ action: 'search', query }, { query });
+      ai.runLogicModel = async () => ({ needsSearch: true, searchQuery: query });
+      await ask('А на Reddit?', { replyText: quote }, policy);
+      assert.equal(stats.searches.length, 0, quote);
+    }
+  }
+});
+
+test('links in a clarification, guessed subject and partial prose cannot override the search results', async () => {
+  const unrelated = 'https://unknown.example/fake';
+  for (const extra of [
+    { goal: 'destination', reference: 'unknown', question: 'Ты про ' + unrelated + '?' },
+    { goal: 'options', reference: 'unknown', question: '[Уточни](tg://user?id=23)' },
+    { goal: 'answer', match: 'partial', answer: 'Попробуй ' + unrelated },
+    { goal: 'answer', match: 'partial', subject: 'unknown.example', answer: 'Смотри варианты.' },
+  ]) {
+    const { ask, ai } = groupScenario({ action: 'search', query: 'Tern Audio', goal: extra.goal },
+      { options: editionOptions, ...extra });
+    ai.performSearch = async () => editionRows;
+    let question;
+    const out = await ask('Какие есть?', { replyText: 'Tern' }, { onClarification: q => { question = q; } });
+    assert.match(out, /cloud\.example/);
+    assert.doesNotMatch(out, /unknown\.example|tg:\/\//);
+    if (extra.question) {
+      assert.ok(question);
+      assert.doesNotMatch(question, /unknown\.example|tg:\/\//);
+    }
+  }
+});
+
+test('a follow-up with no fresh hits keeps the exact previous link and clearly labels it as previous', async () => {
+  const previous = 'https://audio.example/item?id=98';
+  const priorSearch = { query: 'Tern editor', question: 'Где скачать редактор?', goal: 'destination',
+    requiredDomains: [], requiredTimeRange: null, urls: [previous] };
+  for (const change of [false, true]) {
+    const { ask, ai, stats, calls } = groupScenario({ action: 'search', query: 'Tern sound distribution', followUp: 'refine' });
+    ai.performSearch = async () => [];
+    let saved;
+    const out = await ask(change ? 'А на Reddit?' : 'Попробуй ещё раз', { priorSearch }, { onSearchContext: x => { saved = x; } });
+    if (change) {
+      assert.doesNotMatch(out, /audio\.example/);
+      assert.equal(saved.urls.length, 0);
+    } else {
+      assert.ok(out.includes(previous), out);
+      assert.match(out, /прошл|предыдущ|раньше/iu);
+      assert.doesNotMatch(out, /пришли|скинь/iu);
+      assert.equal(saved.urls[0], previous);
+    }
+    assert.equal(calls.length + stats.reviews.length, 1);
+  }
+});
+
+test('the previous list only remembers the exact public options that reached the user', async () => {
+  const { ask, ai } = groupScenario({ action: 'search', goal: 'destination', query: 'Tern Audio' },
+    { answer: 'Для записи сюда.', match: 'direct', options: [editionOptions[1]] });
+  const url = 'https://audio.example/view?id=97';
+  ai.performSearch = async () => [{ ...editionRows[0], url }, ...editionRows.slice(1)];
+  let saved;
+  const out = await ask('Где этот редактор?', {}, { onSearchContext: x => { saved = x; } });
+  assert.ok(out.includes(url));
+  assert.deepEqual([...saved.urls], [url]);
+  assert.doesNotMatch(JSON.stringify(saved), /для записи сюда|способы записи|Запись и обработка аудио/iu);
 });

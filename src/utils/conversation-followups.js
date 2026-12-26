@@ -41,6 +41,8 @@ function compactSearch(value, requestText) {
     requiredDomains:requiredDomainList(domains).slice(0,8),
     requiredTimeRange:['day','week','month','year'].includes(value.requiredTimeRange) ? value.requiredTimeRange : null,
     urls:[...new Set(urls.map(publicUrl).filter(Boolean))].slice(0,8),
+    ...(Array.isArray(value.titles) ? { titles: value.titles.slice(0,8).map(title =>
+      typeof title === 'string' ? title.slice(0,160) : '') } : {}),
     topic:['news','finance'].includes(value.topic) ? value.topic : 'general',
     goal:['destination','options','links'].includes(value.goal) ? value.goal : 'answer',
   };
@@ -229,7 +231,8 @@ class ConversationFollowups {
       if (!sameAnswer && !sameQuestion) return undefined;
     }
     const hint = latest.priorSearch;
-    return { ...hint, requiredDomains:[...hint.requiredDomains], urls:[...hint.urls] };
+    return { ...hint, requiredDomains:[...hint.requiredDomains], urls:[...hint.urls],
+      ...(hint.titles ? { titles:[...hint.titles] } : {}) };
   }
 
   clearSearch(userId, chatId) {

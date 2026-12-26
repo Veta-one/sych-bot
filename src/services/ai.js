@@ -972,32 +972,28 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
           review: (prompt, options) => this.reviewEvidence(prompt, options),
       });
     if (answerDeadline) result.answerDeadline = answerDeadline;
-    if (group && result.searchAttempted && searchDecision.searchQuery) {
-        responsePolicy.onSearchContext?.({
-          ...(searchDecision.followUp ? { continued: true } : {}),
-          query: searchDecision.searchQuery, requiredDomains: searchDecision.requiredDomains || [],
-          requiredTimeRange: searchDecision.requiredTimeRange || null, topic: searchDecision.topic || 'general',
-          goal: searchDecision.goal || (searchDecision.output === 'sources' ? 'links' : 'answer'),
-          urls: result.foundSources.filter(s => !s.supplied && publicUrl(s.url)).slice(0, 8)
-            .map(s => s.url.split(/[?#]/)[0]),
-        });
-    }
+    const remember = text => {
+        if (group && result.searchAttempted && searchDecision.searchQuery && responsePolicy.onSearchContext) {
+            responsePolicy.onSearchContext(group.searchContext(searchDecision, result, text));
+        }
+        return text;
+    };
     if (!responsePolicy.failOnUnavailable && result.foundSources?.length) responsePolicy.onFoundSources?.();
     console.log(`[COLLECT] state=${result.searchOutcome} ms=${result.searchDurationMs} material=${Boolean(result.hasMaterial)}`);
     if (useLookup) {
           const answer = lookupAnswer(result);
           console.log(`[LOOKUP] route=web found=${Boolean(answer)}`);
-          if (answer) return answer;
+          if (answer) return remember(answer);
           const titled = result.foundSources.filter(source => source.title);
           const leads = renderSourceOptions({ ...result, foundSources: titled });
-          return leads ? 'Подходящих данных для точного ответа не хватило. Вот где можно посмотреть.\n\n' + leads
-            : 'Подходящих данных для короткого ответа не нашёл.';
+          return remember(leads ? 'Подходящих данных для точного ответа не хватило. Вот где можно посмотреть.\n\n' + leads
+            : 'Подходящих данных для короткого ответа не нашёл.');
       }
       if (brief) {
         const hasLocalMaterial = Boolean(media.length || extractedText.trim());
         if (!result.hasMaterial && !hasLocalMaterial) {
             responsePolicy.onRoute?.('unavailable');
-            return group.noMaterialReply(searchDecision, result);
+            return remember(group.noMaterialReply(searchDecision, result));
         }
           const packet = group.synthesis(searchDecision, result);
           try {
@@ -1022,22 +1018,27 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
                 }),
               });
               console.log(`[GROUP WEB] sources=${result.sources.length} durationMs=${Date.now() - started}`);
-            return answer.question ? clarify(answer.text, answer.question) : answer.text;
+            return remember(answer.question ? clarify(answer.text, answer.question) : answer.text);
           } catch (error) {
             responsePolicy.onRoute?.('unavailable');
               console.warn(`[GROUP WEB] synthesis_failed code=${group.failureCode(error)} sources=${result.sources.length} durationMs=${Date.now() - started}`);
-              const links = renderFoundSources(result, { open: true });
-              return links ? 'Материалы нашёл, но разобрать их не получилось. Вывод пока подтвердить не могу.\n\n' + links
-                  : 'Сейчас не получилось собрать ответ. Попробуй чуть позже.';
+              const choices = renderSourceOptions(result, { previousUrls: searchDecision.previousUrls });
+              const list = choices || renderFoundSources(result, { open: true });
+              return remember(list ? 'Материалы нашёл, но разобрать их не получилось.\n\n' + list
+                  : 'Сейчас не получилось собрать ответ. Попробуй чуть позже.');
           }
       }
       researchContext = evidenceContext(result);
       researchResult = result;
       console.log(`[RESEARCH] sources=${result.sources.length} claims=${result.claims.length} sufficient=${result.sufficient} errors=${result.errors.length} recovery=${result.recoveryAttempted === true} mode=${result.output} found=${result.foundSources.length} imageIntent=${result.imageIntent || 'none'} images=${result.images.length}`);
       if (searchDecision.output === 'sources' && !responsePolicy.failOnUnavailable) {
-          return await this.renderSourceReply(result, requestText, 'links')
-            || (result.verificationFailed ? conservativeAnswer(result) : 'Поиск не вернул подходящих ссылок.');
+          if (group && !result.foundSources.length && searchDecision.previousUrls?.length) {
+              return remember(group.noMaterialReply(searchDecision, result));
+          }
+          return remember(await this.renderSourceReply(result, requestText, 'links')
+            || (result.verificationFailed ? conservativeAnswer(result) : 'Поиск не вернул подходящих ссылок.'));
       }
+      remember(null);
       // No evidence means no factual draft to improvise around. This also avoids
       // paying for a writer and another verifier during a search outage.
       if (!result.claims.length) {

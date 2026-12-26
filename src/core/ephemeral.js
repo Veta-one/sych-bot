@@ -8,6 +8,7 @@ const PRIVATE_TTL_MS = 30 * 60 * 1000;
 const MAX_PRIVATE_DIALOGS = 64;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_PUBLIC_REQUESTS = 256;
+const PUBLIC_DELIVERY_MS = 15000;
 const PUBLIC_COMPOSITION = 'Составь только готовую реплику от лица Сыча для участников группы. '
   + 'Выполни просьбу без отчёта о её выполнении. Не упоминай владельца, скрытую команду, '
   + 'личную переписку или источник поручения. Не цитируй саму просьбу. '
@@ -72,6 +73,10 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
     if (inFlight.has(requestKey) || publicRequests.has(requestKey)) return true;
     inFlight.add(requestKey);
     const revision = revisions.get(String(msg.from.id)) || 0;
+    // Capture the original author's revision before any async identity,
+    // generation or transport work, even if the request tags somebody else.
+    const sourceAuthor = msg.reply_to_message?.from?.id;
+    const sourceRevision = revisions.get(String(sourceAuthor)) || 0;
     const chatRevision = chatRevisions.get(String(msg.chat.id)) || 0;
     const isCurrent = () => revision === (revisions.get(String(msg.from.id)) || 0)
       && chatRevision === (chatRevisions.get(String(msg.chat.id)) || 0);
@@ -226,7 +231,9 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         false, storage.getChatProfile(msg.chat.id), '', { failOnUnavailable: isPublic }), answerTimeoutMs, 'Private answer'));
       if (typeof answer !== 'string' || !answer.trim()) throw new Error('EMPTY_PRIVATE_ANSWER');
       if (isPublic) {
-        if (isMuted() || !isCurrent()) {
+        const canPublish = () => !isMuted() && isCurrent()
+          && (!sourceAuthor || (revisions.get(String(sourceAuthor)) || 0) === sourceRevision);
+        if (!canPublish()) {
           await reply({ markdown: 'Публикация отменена: режим тишины или удаление данных изменились, пока готовился текст.' });
           return true;
         }
@@ -234,10 +241,22 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         publicAttempted = true;
         publicRequests.set(requestKey, now());
         prune();
-        const published = await runPrivateWork(() => withTimeout(
-          publishMessage(bot, msg, answer, target), 15000, 'Public delivery'));
-        if (!Number.isSafeInteger(published?.messageId) || published.messageId <= 0) throw new Error('PUBLICATION_UNCONFIRMED');
-        onPublicMessage(msg.chat.id, published.text, msg);
+        // A timeout cannot stop an SDK request already awaiting group access.
+        // Invalidate its final transport guard on every completion path.
+        const deadline = now() + PUBLIC_DELIVERY_MS;
+        let open = true;
+        const shouldSend = () => open && now() < deadline && canPublish();
+        let published;
+        try {
+          published = await runPrivateWork(() => withTimeout(
+            publishMessage(bot, msg, answer, target, shouldSend), PUBLIC_DELIVERY_MS, 'Public delivery'));
+        } finally { open = false; }
+        if (published?.ok === false || !Number.isSafeInteger(published?.messageId) || published.messageId <= 0) {
+          throw new Error('PUBLICATION_UNCONFIRMED');
+        }
+        // The network may already have accepted the send before a deletion.
+        // A receipt remains truthful, but stale content stays out of memory.
+        if (canPublish()) onPublicMessage(msg.chat.id, published.text, msg, published.messageId);
         await reply({ markdown: '🦉 Написал в общий чат.' });
         return true;
       }
@@ -253,7 +272,11 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
           chatId: String(msg.chat.id), updated: now() });
       }
       prune();
-    } catch (_) {
+    } catch (error) {
+      if (publicAttempted && error?.code === 'PUBLICATION_CANCELLED') {
+        await reply({ markdown:'Публикация отменена до отправки.' }).catch(() => {});
+        return true;
+      }
       // Do not put Axios/model errors (URLs, tokens, prompts) in logs or another chat.
       if (responseId) await reply({ markdown: publicAttempted
         ? 'Не могу подтвердить публикацию. Проверь общий чат перед повторной просьбой.'

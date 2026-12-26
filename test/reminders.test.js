@@ -155,6 +155,37 @@ test('a direct clarification selects one of two offered clocks without keeping t
   assert.equal(decideAtReview(stale, 'завтра', 'в 10').kind, 'clarify');
 });
 
+test('one quote cannot hide a correction or a separate event with its own clock', () => {
+  for (const [source, ...quotes] of [
+    ['напомни завтра в 10 не надо, лучше в 11 купить хлеб', 'завтра в 10'],
+    ['напомни завтра в 10 позвонить, а в 11 зайти в магазин', 'завтра в 10'],
+    ['напомни завтра в десять позвонить и к 11 приехать в офис', 'завтра в десять'],
+    ['напомни завтра в десять, хотя нет, в одиннадцать купить хлеб', 'завтра в десять'],
+    ['напомни завтра в 10 позвонить. В 11 сходить в магазин', 'завтра', 'В 11'],
+    ['напомни завтра в 10:30 позвонить, в 11 купить хлеб', 'завтра в 10:30'],
+    ['напомни через 5 минут позвонить, а в 11 купить хлеб', 'через 5 минут'],
+    ['напомни завтра в 10 купить хлеб, потом в 11 позвонить', 'завтра в 10'],
+    ['напомни завтра в 10, хотя нет, через 30 минут купить хлеб', 'через 30 минут'],
+  ]) {
+    assert.equal(decideAtReview(source, ...quotes).kind, 'clarify', source);
+  }
+});
+
+test('a clock in the requested subject is preserved without taking over the notification time', () => {
+  for (const [source, subject] of [
+    ['напомни завтра в 10 купить билеты на 13:00', 'купить билеты на 13:00'],
+    ['напомни завтра в 10 про встречу в 11:30', 'про встречу в 11:30'],
+    ['завтра в 10 напомни, что в 11 встреча', 'в 11 встреча'],
+    ['напомни завтра в 10 купить билет на 11 ряд', 'купить билет на 11 ряд'],
+  ]) {
+    const result = decideAtReview(source, 'завтра в 10');
+    assert.equal(result.targetTime, '2026-12-27T05:00:00.000Z', source);
+    assert.equal(result.reminderText, subject);
+  }
+  const wrong = decideAtReview('напомни завтра в 10 про встречу в 11:30', 'завтра', 'в 11:30');
+  assert.equal(wrong.kind, 'clarify');
+});
+
 test('a weekday and an explicit or relative calendar date must agree in the requested zone', () => {
   for (const quote of ['в пятницу 27 декабря в 10', 'в пятницу 27.12.2026 в 10', 'в пятницу 2026-12-27 в 10',
     'завтра в понедельник в 10', 'завтра 28 декабря в 10', 'в воскресенье и в понедельник в 10']) {
@@ -311,7 +342,7 @@ function reminderDeliveryFixture() {
 }
 
 test('late cancellation, mute or ban during group authorization prevents reminder delivery', async () => {
-  for (const reason of ['forget', 'mute', 'ban']) {
+  for (const reason of ['forget', 'mute', 'topic', 'ban']) {
     const { create, tasks, storage } = reminderDeliveryFixture();
     let release, sends = 0;
     const bot = { requireGroupAccess: () => new Promise(resolve => { release = resolve; }) };
@@ -319,11 +350,131 @@ test('late cancellation, mute or ban during group authorization prevents reminde
     const tick = deliver();
     if (reason === 'forget') tasks.length = 0;
     if (reason === 'mute') storage.isChatMuted = () => true;
+    if (reason === 'topic') storage.isTopicMuted = (chat, thread) => chat === -97654 && thread === 22222;
     if (reason === 'ban') storage.isBanned = () => true;
     release();
     await tick;
     assert.equal(sends, 0, reason);
     assert.equal(tasks.length, reason === 'forget' ? 0 : 1, reason);
+  }
+});
+
+test('muting a single topic suppresses its reminder before access and at every transport attempt', async () => {
+  const { create, tasks, storage } = reminderDeliveryFixture();
+  let muted = true, checks = 0;
+  const guards = [];
+  storage.isTopicMuted = (chatId, threadId) => muted && chatId === -97654 && threadId === 22222;
+  const deliver = create({ async requireGroupAccess() { checks++; } }, storage, async (_bot, _chatId, _body, opts) => {
+    guards.push(opts.shouldSend());
+    if (guards.length === 1) {
+      muted = true;
+      guards.push(opts.shouldSend());
+      return { ok: false, cancelled: true };
+    }
+    return { ok: true, messageId: 99 };
+  });
+  await deliver();
+  assert.equal(checks, 0);
+  assert.equal(tasks.length, 1);
+  muted = false;
+  await deliver();
+  assert.deepEqual(guards, [true, false]);
+  assert.equal(tasks.length, 1);
+  muted = false;
+  await deliver();
+  assert.deepEqual(guards, [true, false, true]);
+  assert.equal(tasks.length, 0);
+});
+
+test('an unconfirmed result never deletes the reminder, claims success or sends on the next tick', async () => {
+  for (const outcome of [null, undefined, {}, { messageId: 16 }, { ok: 1, messageId: 16 }, { ok: false, messageId: 16 },
+    ...[undefined, null, 0, -1, 0.1, '12', Number.MAX_SAFE_INTEGER + 1].map(messageId => ({ ok: true, messageId })),
+    Object.assign(new Error('private-test'), { code: 'RICH_DELIVERY_UNCONFIRMED' }),
+    Object.assign(new Error('private-test'), { code: 'STRICT_DELIVERY_UNCONFIRMED' })]) {
+    const { create, tasks, storage, logs } = reminderDeliveryFixture();
+    let attempts = 0;
+    const deliver = create({}, storage, async () => {
+      attempts++;
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    });
+    await deliver();
+    await deliver();
+    assert.equal(attempts, 1);
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].deliveryUnconfirmed, true);
+    assert.deepEqual(logs, ['[REMINDER] DELIVERY_UNCONFIRMED']);
+  }
+});
+
+test('a failed hold write keeps the in-memory guard and does not interrupt the next reminder', async () => {
+  const { create, storage, tasks, logs } = reminderDeliveryFixture();
+  tasks.push({ ...tasks[0], id: 2, chatId: -200 });
+  let writes = 0;
+  storage.forceSave = () => { if (!writes++) throw new Error('test-private'); };
+  storage.removeReminders = ids => { tasks.splice(tasks.findIndex(task => ids.includes(task.id)), 1); };
+  const chats = [];
+  const deliver = create({}, storage, async (_bot, chatId) => {
+    chats.push(chatId);
+    if (chatId === -97654) throw Object.assign(new Error('test-private'), { code: 'RICH_DELIVERY_UNCONFIRMED' });
+    return { ok: true, messageId: 1 };
+  });
+  await deliver();
+  await deliver();
+  assert.deepEqual(chats, [-97654, -200]);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].deliveryUnconfirmed, true);
+  assert.match(logs.join('\n'), /HOLD_SAVE_FAILED/);
+  assert.doesNotMatch(logs.join('\n'), /test-private/);
+});
+
+test('an explicit Telegram rejection remains retryable until a positive message id arrives', async () => {
+  const { create, tasks, storage, logs } = reminderDeliveryFixture();
+  let attempts = 0;
+  const deliver = create({}, storage, async () => ++attempts === 1
+    ? { ok: false, rejected: true } : { ok: true, messageId: 123 });
+  await deliver();
+  assert.equal(tasks.length, 1);
+  assert.doesNotMatch(logs.join('\n'), /DELIVERED/);
+  await deliver();
+  assert.equal(tasks.length, 0);
+  assert.equal(logs.at(-1), '[REMINDER] DELIVERED');
+});
+
+test('an unconfirmed reminder survives a restart, allows new reminders and remains erasable', async t => {
+  const os = require('node:os');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sych-reminder-result-'));
+  const previous = process.env.SYCH_DATA_DIR;
+  process.env.SYCH_DATA_DIR = dataDir;
+  t.after(() => {
+    if (previous == null) delete process.env.SYCH_DATA_DIR;
+    else process.env.SYCH_DATA_DIR = previous;
+    if (path.resolve(dataDir).startsWith(path.resolve(os.tmpdir()) + path.sep)) {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+  const { StorageService } = require('../src/services/storage');
+  const { create } = reminderDeliveryFixture();
+  for (const erase of [42, 77]) {
+    const original = new StorageService({ dataDir });
+    const past = new Date(Date.now() - 60000).toISOString();
+    original.data.reminders.push({ id: 1, chatId: -100, userId: 42, sourceUserId: 77, time: past, text: 'synthetic' });
+    original.save();
+    original.forceSave();
+    await create({}, original, async () => ({ ok: true }))();
+    const storage = new StorageService({ dataDir });
+    assert.equal(storage.data.reminders[0]?.deliveryUnconfirmed, true);
+    storage.addReminder(-100, 42, 'test', new Date(Date.now() + 60000).toISOString(), 'another');
+    storage.data.reminders[1].time = past;
+    const sent = [];
+    await create({}, storage, async (_bot, _chat, { html }) => {
+      sent.push(html);
+      return { ok: true, messageId: 1 };
+    })();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /another/);
+    assert.equal((await storage.forgetUser(erase)).remindersRemoved, 1);
+    assert.deepEqual(new StorageService({ dataDir }).data.reminders, []);
   }
 });
 
@@ -345,7 +496,7 @@ test('reminder diagnostics report only the outcome without user data or provider
   const { create, tasks, storage, logs } = reminderDeliveryFixture();
   await create({}, storage, async () => { throw new Error('private-test'); })();
   assert.equal(tasks.length, 1);
-  await create({}, storage, async () => ({ ok: true }))();
+  await create({}, storage, async () => ({ ok: true, messageId: 21 }))();
   assert.equal(tasks.length, 0);
   assert.equal(logs.length, 2);
   assert.doesNotMatch(logs.join('\n'), /98765|97654|22222|private-test/);
@@ -363,7 +514,12 @@ test('reminder delivery preserves topic and reply and retries failed sends witho
   const deliver = box.exports.createReminderDelivery({}, {
     getPendingReminders: () => tasks,
     removeReminders: ids => { tasks = tasks.filter(t => !ids.includes(t.id)); }, forceSave() {},
-  }, async (...args) => { sent.push(args); if (fail) throw new Error('timeout'); await gate; });
+  }, async (...args) => {
+    sent.push(args);
+    if (fail) throw new Error('timeout');
+    await gate;
+    return { ok: true, messageId: 22 };
+  });
   await deliver();
   assert.equal(tasks.length, 1);
   fail = false;
@@ -390,7 +546,7 @@ test('muting a chat holds its reminders until the chat is unmuted', async () => 
     getPendingReminders: () => tasks,
     isChatMuted: chatId => muted && chatId === -100,
     removeReminders: ids => { tasks = tasks.filter(t => !ids.includes(t.id)); }, forceSave() {},
-  }, async (...args) => { sent.push(args); });
+  }, async (...args) => { sent.push(args); return { ok: true, messageId: 23 }; });
   await deliver();
   assert.equal(sent.length, 0);
   assert.equal(tasks.length, 1);
@@ -413,7 +569,7 @@ test('a chat-local ban holds only that users reminder in that chat', async () =>
     getPendingReminders: () => tasks,
     isBanned: (user, chat) => banned && user === 42 && chat === -100,
     removeReminders: ids => { tasks = tasks.filter(t => !ids.includes(t.id)); }, forceSave() {},
-  }, async (bot, chat) => { sent.push(chat); });
+  }, async (bot, chat) => { sent.push(chat); return { ok: true, messageId: sent.length }; });
   await deliver();
   assert.deepEqual(sent, [-200]);
   assert.equal(tasks.length, 1);

@@ -41,7 +41,7 @@ function createPublication(bot, msg, target = null) {
   }
 
   return {
-    async send(answer) {
+    async send(answer, shouldSend) {
       if (typeof answer !== 'string' || !answer.trim()) throw publicationError('PUBLICATION_EMPTY');
       let text = answer.trim();
       const entities = [];
@@ -58,12 +58,22 @@ function createPublication(bot, msg, target = null) {
       }
       if (text.includes('{{recipient}}')) throw publicationError('PUBLICATION_INVALID_TARGET');
       if (text.length > 4096) throw publicationError('PUBLICATION_TOO_LONG');
+      const delivery = { ...options, ...(entities.length ? { entities } : {}) };
+      if (shouldSend !== undefined) {
+        let allowed = false;
+        try { allowed = shouldSend() === true; } catch { /* fail closed */ }
+        if (!allowed) throw publicationError('PUBLICATION_CANCELLED');
+        // The group wrapper checks this again after asynchronous access
+        // verification and removes the local symbol before transport.
+        delivery[Symbol.for('sych.shouldSend')] = shouldSend;
+      }
       let sent;
       try {
         // One attempt: an ambiguous network failure may already have delivered
         // the public message. Retrying or falling back could post it twice.
-        sent = await bot.sendMessage(chatId, text, { ...options, ...(entities.length ? { entities } : {}) });
-      } catch (_) {
+        sent = await bot.sendMessage(chatId, text, delivery);
+      } catch (error) {
+        if (error?.code === 'STRICT_DELIVERY_CANCELLED') throw publicationError('PUBLICATION_CANCELLED');
         throw publicationError('PUBLICATION_UNCONFIRMED');
       }
       if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0) {

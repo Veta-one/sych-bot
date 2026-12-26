@@ -68,7 +68,8 @@ function instructionText(msg) {
 // No network at all, as distinct from opening one supplied page without
 // searching the web. "Maps that work offline" describes the object.
 function networkForbidden(text) {
-  if (/(?:не (?:используй|подключай) (?:интернет|сеть)|не (?:ходи|лезь|выходи|заглядывай) в (?:сеть|интернет)|в (?:сеть|интернет) не (?:ходи|лезь|выходи)|\bno web\b)/u.test(text)) return true;
+  // A ban on using the network still governs later clauses in the same request.
+  if (/(?:не (?:надо |нужно |стоит |следует )?(?:(?:использ(?:уй|овать)|подключ(?:ай|ать)) (?:интернет|сеть)|(?:искать|ищи|смотр(?:еть|и)|провер(?:ять|яй)) в (?:интернете|сети))|(?:интернет|сеть) не (?:используй|подключай)|не (?:ходи|лезь|выходи|заглядывай) в (?:сеть|интернет)|в (?:сеть|интернет) не (?:ходи|лезь|выходи)|\bno web\b)/u.test(text)) return true;
   if (/только (?:в|по|из|на) (?:(?:этом|этих|этой|этому|этим|этого|приложенном|присланному|моему|данному) )?(?:файл|текст|документ|таблиц|скрин|переписк|заголов|сообщени|вложени|фото)/u.test(text)) return true;
   if (/(?:поиск в (?:интернете|сети) не (?:нужен|нужно|надо)|без (?:выхода в интернет|поиска в (?:интернете|сети)))/u.test(text)) return true;
   const instruction = text.replace(/(?:работа\p{L}*|доступн\p{L}*|запуска\p{L}*|функционир\p{L}*|использовать|проигрыва\p{L}*|играть|читать|смотреть|ездить|пользоваться|слушать) (?:и )?без интернета/gu, ' ');
@@ -158,8 +159,9 @@ function usableQuery(query, context = {}) {
     String(value || '').split('\n').some(line => {
     const source = normalized(line.replace(/^(?:(?:user|assistant|сыч)|[^\n]{1,80}\[участник \d+\])(?: \[[^\]\n]*\])*:\s*/iu, ''));
     const quote = source.replace(/^[\s«"'“”]+|[\s»"'“”.,?!]+$/gu, '');
-    return quote.length >= 16 && quote.split(' ').length >= 2 && q.includes(quote)
-      && (quote.length >= 32 || q !== quote || /(?:личн|служебн|пометк|секрет|парол)/u.test(quote));
+    if (!quote || !q.includes(quote)) return false;
+    if (/(?:личн|служебн|пометк|секрет|парол)/u.test(quote)) return true;
+    return quote.length >= 16 && quote.split(' ').length >= 2 && (quote.length >= 32 || q !== quote);
   }));
 }
 

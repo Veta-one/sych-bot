@@ -410,6 +410,14 @@ function stopOnLostDelivery(error) {
   if (uncertainDelivery(error)) throw photoRecoveryStopped();
 }
 
+function ordinaryResult(response, mode) {
+  const { data, status } = response;
+  if (strictRejection(data, status)) return { ok: false, rejected: true };
+  const id = data?.result?.message_id;
+  if (data?.ok !== true || !Number.isSafeInteger(id) || id <= 0 || status >= 500) throw photoRecoveryStopped();
+  return { ok: true, mode, messageId: id };
+}
+
 async function sendOrdinaryRich(bot, chatId, content, opts) {
   const { shouldSend } = opts;
   const rich = {};
@@ -430,7 +438,7 @@ async function sendOrdinaryRich(bot, chatId, content, opts) {
   // переменные окружения HTTP(S)_PROXY (иначе локальный прокси ломает запрос).
   try {
     const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: rich, ...extra }, { proxy: false, timeout: 12000 }, shouldSend);
-    return { ok: true, mode: 'rich', messageId: response.data?.result?.message_id };
+    return ordinaryResult(response, 'rich');
   } catch (e) {
     stopOnLostDelivery(e);
     checkStrictDelivery(shouldSend);
@@ -444,7 +452,7 @@ async function sendOrdinaryRich(bot, chatId, content, opts) {
       try {
         const response = await postRich(bot, `${API}/sendRichMessage`, { chat_id: chatId, rich_message: textOnly, ...extra }, { proxy: false, timeout: 12000 }, shouldSend);
         console.error('[RICH] MEDIA_REJECTED');
-        return { ok: true, mode: 'rich-noimg', messageId: response.data?.result?.message_id };
+        return ordinaryResult(response, 'rich-noimg');
       } catch (error) { stopOnLostDelivery(error); }
     }
 
@@ -464,41 +472,37 @@ async function sendOrdinaryRich(bot, chatId, content, opts) {
     if (opts.silent) legacy.disable_notification = true;
 
     // Для markdown-контента пробуем сохранить разметку (legacy Markdown), иначе плейн.
-    const sendChunk = (text, options) => {
+    const sendChunk = async (text, options) => {
       checkStrictDelivery(shouldSend);
       if (shouldSend) options[Symbol.for('sych.shouldSend')] = shouldSend;
-      return bot.sendMessage(chatId, text, options);
+      const sent = await bot.sendMessage(chatId, text, options);
+      if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0) throw photoRecoveryStopped();
+      return sent.message_id;
     };
+    const quoted = content.fallback == null ? quoteFallback(textOnly) : null;
+    const markdown = content.markdown != null && content.fallback == null && !quoted;
+    const plain = content.fallback ?? textOnly.markdown ?? htmlToPlain(textOnly.html);
+    const chunks = quoted || splitChunks(plain).map(text => ({ text }));
     let messageId;
-    const quotedChunks = content.fallback == null ? quoteFallback(textOnly) : null;
-    if (quotedChunks) {
-      for (const chunk of quotedChunks) {
-        const sent = await sendChunk(chunk.text, { ...legacy, entities: chunk.entities });
-        messageId ||= sent.message_id;
-      }
-      return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
-    }
-    if (content.markdown != null && content.fallback == null) {
-      for (const chunk of splitChunks(textOnly.markdown)) {
+    try {
+      for (const { text, entities } of chunks) {
+        let id;
         try {
-          const sent = await sendChunk(chunk, { ...legacy, parse_mode: 'Markdown' });
-          messageId ||= sent.message_id;
+          id = await sendChunk(text, { ...legacy, ...(entities ? { entities } : {}),
+            ...(markdown ? { parse_mode: 'Markdown' } : {}) });
         } catch (error) {
           stopOnLostDelivery(error);
-          const sent = await sendChunk(chunk, legacy); // совсем сырой текст
-          messageId ||= sent.message_id;
+          if (!markdown) throw error;
+          id = await sendChunk(text, { ...legacy });
         }
+        messageId ||= id;
       }
-      return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
+    } catch (error) {
+      // The emergency sender cannot safely replay an already accepted prefix.
+      if (messageId && error.code !== 'STRICT_DELIVERY_CANCELLED') throw photoRecoveryStopped();
+      throw error;
     }
-
-    const plain = content.fallback != null ? content.fallback
-      : textOnly.markdown ?? htmlToPlain(textOnly.html);
-    for (const chunk of splitChunks(plain)) {
-      const sent = await sendChunk(chunk, legacy);
-      messageId ||= sent.message_id;
-    }
-    return { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId };
+    return messageId ? { ok: true, mode: 'fallback', error: 'RICH_REJECTED', messageId } : { ok: false, rejected: true };
   }
 }
 

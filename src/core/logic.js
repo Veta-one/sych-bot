@@ -59,8 +59,13 @@ const recentActiveUsers = [];
 const handleEphemeral = createEphemeralHandler({
     config, storage, ai, sendRich,
     getPublicHistory: (_chatId, msg) => history.context(history.room(msg), { msg }),
-    publishMessage: (bot, msg, answer, target) => createPublication(bot, msg, target).send(answer),
-    onPublicMessage: (_chatId, text, msg) => history.add(history.room(msg), { sender:{id:config.botId}, text }),
+    publishMessage: (bot, msg, answer, target, shouldSend) => createPublication(bot, msg, target).send(answer,
+      () => shouldSend() && !profileDeletionPending(msg.from.id)
+        && !profileDeletionPending(msg.reply_to_message?.from?.id)),
+    onPublicMessage: (_chatId, text, msg, messageId) => history.add(history.room(msg), {
+      sender:{id:config.botId}, text, messageId, relatedUserId:msg.from.id,
+      sourceUserIds:msg.reply_to_message?.from?.id ? [String(msg.reply_to_message.from.id)] : [],
+    }),
     download: async url => axios.get(url, { responseType: 'arraybuffer', timeout: 15000, maxContentLength: 20 * 1024 * 1024 }),
 });
 

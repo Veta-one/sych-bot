@@ -1,6 +1,6 @@
 const { withTimeout } = require('../utils/async');
 const { webDirective, searchRequestIntent, hasSourceConstraint, isHighStakes, changingFact, usableQuery, commandTopic } = require('../utils/content-policy');
-const { writerExcerpt, renderSourceOptions, renderFoundSources, renderResearchImages, withoutResearchMedia, sourceCoverageNote } = require('./research');
+const { publicUrl, requestedUrls, writerExcerpt, renderSourceOptions, renderFoundSources, renderResearchImages, withoutResearchMedia, sourceCoverageNote } = require('./research');
 
 // The first turn can be the complete reply. No preliminary classifier for ordinary dialogue.
 const decision = `Ты выбираешь действие и, когда можешь, сразу отвечаешь. Внешний формат одного JSON-объекта обязателен. Правила стиля относятся к полю answer. Никогда не описывай выбор действия собеседнику.
@@ -40,9 +40,14 @@ function depth(detail) {
   return 'Выбери объём по текущей просьбе и сложности задачи.';
 }
 
+function includesAddress(text) {
+  return /(?:https?|tg|ftp|mailto):|www\.|<a\s|\]\(|(?:^|[^\p{L}\d])[\p{L}\d_-]+\.[\p{L}]{2,}(?:\b|\/|$)/iu.test(String(text).normalize('NFKC').replace(/[\p{Cf}]/gu, ''));
+}
+
 function clarification(value) {
   if (value?.action !== 'clarify' && value?.reference !== 'unknown') return '';
   const question = typeof value.question === 'string' ? value.question.trim() : '';
+  if (includesAddress(question)) return 'Уточни, какой вариант ты имеешь в виду?';
   return question || 'Уточни, о чём именно речь? Можно ссылку.';
 }
 
@@ -104,10 +109,15 @@ function planFor(value, text, links, directive = webDirective(text), context = {
     : previousDomains.length ? previousDomains : validDomains(value.domains);
   const period = inherit?.requiredTimeRange || value.period;
   const requiredTimeRange = intent.requiredTimeRange || (['day', 'week', 'month', 'year'].includes(period) ? period : null);
+  // A changed scope must not make an older hit look like a new match.
+  const sameScope = inherit && needsSearch && previousDomains.length === requiredDomains.length
+    && previousDomains.every(domain => requiredDomains.includes(domain))
+    && (inherit.requiredTimeRange || null) === requiredTimeRange;
   const imageIntent = ['requested', 'illustrate'].includes(value.imageIntent) ? value.imageIntent : null;
   const detail = ['brief', 'detailed'].includes(value.detail) ? value.detail : 'normal';
   return { action, goal, detail, needsSearch, requireWeb: forced, searchQuery: needsSearch ? query : null,
-    ...(prior ? { previousUrls: prior.urls || [], followUp: value.followUp } : {}),
+    ...(prior ? { followUp: value.followUp } : {}),
+    ...(sameScope ? { previousUrls: prior.urls || [], previousTitles: prior.titles || [] } : {}),
     output: action === 'verify' ? 'answer' : action === 'links' ? 'sources' : 'brief',
     sourceUse: !needsSearch || value.readSources === true || (action === 'verify' && links.length && value.readSources !== false) ? 'read' : 'context',
     requiredDomains, preferredDomains: requiredDomains, requiredTimeRange, timeRange: requiredTimeRange,
@@ -125,7 +135,9 @@ async function recoverQuery(ai, config, storage, { plan, context, boundary = con
     return await request(ai, config, storage, {
       usage, system: queryInstruction, content: JSON.stringify(context), temperature: 0, timeoutMs: Math.min(12000, timeoutMs),
       parse: data => {
-        if (typeof data?.question === 'string' && data.question.trim()) return clarify(data.question.trim());
+        if (typeof data?.question === 'string' && data.question.trim()) {
+          return clarify(clarification({ action: 'clarify', question: data.question }));
+        }
         if (!usableQuery(data?.query, boundary)) throw Error('GROUP_QUERY');
         const action = [plan?.action, data.action].includes('verify') ? 'verify'
           : [plan?.action, data.action].includes('links') ? 'links' : 'search';
@@ -139,6 +151,34 @@ async function recoverQuery(ai, config, storage, { plan, context, boundary = con
   }
 }
 
+function previousHits(plan) {
+  if (!Array.isArray(plan.previousUrls)) return [];
+  return plan.previousUrls.slice(0, 8).map((url, index) => ({
+    id: 'S' + (index + 1), url, title: plan.previousTitles?.[index] || '',
+  }));
+}
+
+// Record only URLs that appeared in this particular response. A string in
+// model prose is never sufficient. Match against the actual provider rows.
+function searchContext(plan, result, text) {
+  const sources = [...(result.foundSources || []).filter(s => !s.supplied), ...previousHits(plan)];
+  const visible = new Set(requestedUrls({ text: String(text || '').replace(/&amp;/g, '&') }));
+  const addresses = new Map();
+  for (const row of sources) {
+    const url = publicUrl(row.url);
+    if (!url || !visible.has(url) || /[?&](?:access_token|token|key|secret|signature|auth|password)=/i.test(url)) continue;
+    if (addresses.size >= 8) break;
+    addresses.set(url, String(row.title || '').slice(0, 160));
+  }
+  return {
+    ...(plan.followUp ? { continued: true } : {}),
+    query: plan.searchQuery, requiredDomains: plan.requiredDomains || [],
+    requiredTimeRange: plan.requiredTimeRange || null, topic: plan.topic || 'general',
+    goal: plan.goal || (plan.output === 'sources' ? 'links' : 'answer'),
+    urls: [...addresses.keys()], titles: [...addresses.values()],
+  };
+}
+
 // Distinguish an empty result from a transport failure before calling a writer.
 // A requested URL that could not be opened is only metadata.
 function noMaterialReply(plan, result) {
@@ -147,6 +187,13 @@ function noMaterialReply(plan, result) {
   const sites = plan.requiredDomains || [];
   const site = sites.includes('reddit.com') ? ' на Reddit' : sites.includes('github.com') ? ' на GitHub' : '';
   if (!plan.needsSearch) return 'Не смог прочитать страницу. Пришли текст или скрин, разберу по нему.';
+  const previous = renderSourceOptions({ foundSources: previousHits(plan) });
+  if (previous) {
+    const status = !result.searchAttempted ? 'Не успел повторить поиск'
+      : result.searchOutcome === 'timeout' ? 'Не дождался ответа'
+      : result.searchOutcome === 'failed' ? 'Повторный поиск не сработал' : 'Нового не нашёл';
+    return status + site + '. Вот что было в прошлой выдаче.\n\n' + previous;
+  }
   if (!result.searchAttempted) return 'Не успел запустить поиск' + site + '. Попробуй ещё раз.';
   if (result.searchOutcome === 'timeout') return 'Не дождался ответа от поиска' + site + '. Попробуй чуть позже.';
   if (result.searchOutcome === 'failed') return 'Поиск' + site + ' сейчас не сработал. Попробуй чуть позже.';
@@ -160,7 +207,7 @@ function synthesis(plan, result) {
       const limit = compact ? 850 : supplied ? (pageText || snippet || '').length : 2100;
       const excerpt = writerExcerpt(source, plan.searchQuery, limit);
       return { id, title, url, level, publishedAt, periodUnverified: source.periodUnverified, ...excerpt,
-        seenBefore: plan.previousUrls?.includes(url.split(/[?#]/)[0]) || undefined,
+        seenBefore: plan.previousUrls?.includes(url) || undefined,
         truncated: truncated || excerpt.truncated, readStatus, supplied };
     });
     const { images, requestedSources, searchAttempted, searchOutcome, hasSearchMaterial, asOf, targetUrls } = result;
@@ -183,7 +230,7 @@ function synthesis(plan, result) {
 // If a web answer silently assumes a name found only in the results, qualify it without dropping the answer.
 function inferredSubject(value, result, conversation) {
   const name = typeof value?.subject === 'string' ? value.subject.trim() : '';
-  if (!conversation || !name || name === 'general' || name.length > 90 || !/^[\p{L}\p{N} .,'’«»()-]+$/u.test(name)) return '';
+  if (!conversation || includesAddress(name) || !name || name === 'general' || name.length > 90 || !/^[\p{L}\p{N} .,'’«»()-]+$/u.test(name)) return '';
   const normalize = s => String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const subject = normalize(name);
   const mentions = text => (' ' + normalize(text) + ' ').includes(' ' + subject + ' ');
@@ -216,10 +263,10 @@ function render(value, result, conversation, hasLocalMaterial = false, plan = {}
     return [question, choices].filter(Boolean).join('\n\n');
   }
   const prose = typeof value?.answer === 'string' ? withoutResearchMedia(value.answer).trim() : '';
-  // For a list of destinations all addresses are inserted from the provider
-  // rows. Never let a model-authored second URL compete with the selected ID.
-  const text = navigational && /(?:https?|tg|ftp|mailto):|www\.|<a\s|\]\(|(?:^|[^\p{L}\d])[\p{L}\d_-]+\.[\p{L}]{2,}(?:\b|\/|$)/iu.test(prose)
-    ? '' : prose;
+  // Any clickable alternatives come from matched source rows, including
+  // partial answers, clarifications and inferred subjects.
+  const showChoices = navigational || unresolved || options.length;
+  const text = showChoices && includesAddress(prose) ? '' : prose;
   const media = renderResearchImages(result, value?.imageIds);
   const alternatives = options.length || navigational || unresolved || (!selected.length && !media && result.searchAttempted);
   // Missing IDs are not a statement that the search found nothing.
@@ -360,4 +407,4 @@ async function request(ai, config, storage, { system, content, timeoutMs, parse,
   return attempt(remaining, secondary);
 }
 
-module.exports = { failureCode, decision, recoverQuery, webDirective, depth, planFor, synthesis, render, request, noMaterialReply, clarification };
+module.exports = { failureCode, decision, recoverQuery, webDirective, depth, planFor, synthesis, render, request, noMaterialReply, searchContext, clarification };

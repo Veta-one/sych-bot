@@ -197,8 +197,37 @@ function completeTimeQuote(source, quote) {
     && !splitsToken(fragment.at(-1), source[at + fragment.length]);
 }
 
-function missingTimePart(source, expression) {
-  const full = normalize(source), quoted = normalize(expression);
+const calendar = /(?<![а-я])(?:сегодня|(?:после)?завтра|понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)(?![а-я])|\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b|\b\d{4}-\d\d-\d\d\b|\b\d{1,2} (?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: \d{4})?/g;
+
+function clockParts(text) {
+  // Keep the original positions but don't count a date or a UTC offset as a clock.
+  const mask = value => ' '.repeat(value.length);
+  const input = text.replace(calendar, mask).replace(/(?:utc|gmt)\s*[+-]\d{1,2}(?::\d\d)?/g, mask);
+  return [...input.matchAll(/(?<![а-яa-z\d])(?:(?:в|к|на)\s+\d{1,2}(?::\d\d)?|\d{1,2}:\d\d|через(?=\s+(?:\d|полчаса|полтора|минут|час|день|сутки|недел)))(?![\d:]|[./]\d)/g)];
+}
+
+function notificationScope(full, quoted, fromRequest) {
+  const clocks = clockParts(full);
+  if (clocks.length < 2) return full;
+  // Multiple clocks compete by default, even if a model returned only one.
+  // A second time may describe the task, but cannot move the notification.
+  if (!fromRequest || clocks.length !== 2) return null;
+  const [first, second] = clocks;
+  const extracted = clockParts(quoted);
+  if (extracted.length !== 1 || extracted[0][0] !== first[0]) return null;
+  const gap = full.slice(first.index + first[0].length, second.index).trim();
+  // "в 10 напомни, что в 11 встреча" / "в 10 про встречу в 11".
+  const subject = /^(?:(?:утра|вечера|дня|ночи)\s*)?(?:напомни(?: мне)?\s*)?[,:\s]*(?:что|про|о|об|обо)(?:\s+[^,;.!?]*)?$/.test(gap);
+  // "в 10 купить билеты на 13:00": an action and its object, not another clause.
+  const objectTime = second[0].startsWith('на ') && !/[,;.!?]/.test(gap)
+    && /(?:^|\s)[а-я]+(?:ть|ти|чь)(?:ся)?\s+[а-я\d-]+(?:\s+[а-я\d-]+)*$/.test(gap);
+  return subject || objectTime ? full.slice(0, second.index) : null;
+}
+
+function missingTimePart(source, expression, fromRequest) {
+  const quoted = normalize(expression);
+  const full = notificationScope(normalize(source), quoted, fromRequest);
+  if (full === null) return 'ambiguous';
   // An unambiguous relative timer may be followed by a date belonging to
   // the subject, e.g. "через 10 минут купить билеты на 13:00".
   if (/^через /.test(quoted) && duration(quoted) && full.includes(quoted)) {
@@ -211,7 +240,6 @@ function missingTimePart(source, expression) {
       || /(?<![а-я])(?:в|к|на)\s+\d{1,2}(?::\d\d)?(?:\s+(?:утра|вечера|дня|ночи|час(?:а|ов)?))?,?\s+(?:или|либо|и)\s+(?:(?:в|к|на)\s+)?\d{1,2}(?!\d)/.test(full)) {
     return 'ambiguous';
   }
-  const calendar = /(?<![а-я])(?:сегодня|(?:после)?завтра|понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)(?![а-я])|\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b|\b\d{4}-\d\d-\d\d\b|\b\d{1,2} (?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: \d{4})?/g;
   const clock = /\b\d{1,2}:\d{2}\b|(?<![а-я])(?:утра|вечера|вечером|ночи|после|через|около)(?![а-я])/g;
   for (const [pattern, issue] of [[calendar, 'date'], [clock, 'time']]) {
     const parts = new Set(quoted.match(pattern));
@@ -257,7 +285,7 @@ function resolveReminderDecision(parsed, { userText, contextText = '', contextDa
   }
   const expression = quotes.join(' ');
   // Losing a day or timezone in extraction must not silently change the deadline.
-  const missing = missingTimePart(source, expression);
+  const missing = missingTimePart(source, expression, parsed.timeSource === 'request');
   if (missing) return clarification(missing);
   // For a bare reply request, retain the actual announcement, including its
   // details, instead of trusting a model to invent or shorten the subject.
