@@ -1090,7 +1090,7 @@ class StorageService {
   updateChatProfile(chatId, updates) {
     const blockedUntil = this.chatProfilesBlockedUntil.get(String(chatId)) || 0;
     if (blockedUntil > Date.now()) {
-      console.log(`[PRIVACY] Пропущено устаревшее обновление профиля чата ${chatId} после удаления памяти.`);
+      console.log('[PRIVACY] stale_profile_update_skipped');
       return;
     }
 
@@ -1121,7 +1121,7 @@ class StorageService {
     this.chatProfiles[chatId] = current;
     this.saveChatProfiles();
 
-    console.log(`[CHAT PROFILE] Обновлен профиль чата ${chatId}: "${current.topic}"`);
+    console.log('[CHAT PROFILE] updated');
   }
 
   // Установить тему вручную (команда "Сыч, этот чат про...")
@@ -1134,7 +1134,7 @@ class StorageService {
     this.chatProfiles[chatId].lastUpdated = new Date().toISOString();
     this.saveChatProfiles();
 
-    console.log(`[CHAT PROFILE] Тема установлена вручную для ${chatId}: "${topic}"`);
+    console.log('[CHAT PROFILE] set_manually');
   }
 }
 

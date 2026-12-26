@@ -110,7 +110,8 @@ for (const [name, latest] of [
     assert.equal(state.audits.length, 1);
     assert.match(answer, /RECOVERY_FINAL_RESPONSE/);
     assert.doesNotMatch(answerBeforeMaterials(answer), /unrelated-translator/);
-    assert.match(answer, /<details><summary>Источники<\/summary>[\s\S]*unrelated-translator/);
+    assert.match(answer, /<details><summary>Источники<\/summary>[\s\S]*memory-model/);
+    assert.doesNotMatch(answer, /unrelated-translator/);
     assert.equal(state.result.claims.length, 1, 'Recovery replaces the assessment rather than merging stale claims');
     assert.equal(state.result.claims[0].claim, recoveredClaim.claim);
     assert.equal(state.result.claims[0].url, supplied[1]);

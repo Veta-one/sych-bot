@@ -150,3 +150,57 @@ test('research veto does not cover plain lookup, links, chat, or local work', ()
     null,
   ]) assert.equal(requiresResearch(text), false, String(text).slice(0, 100));
 });
+
+test('the current request sets the same web boundary in both planners', () => {
+  const { webDirective } = require('../src/utils/content-policy');
+  for (const phrase of ['Не погуглишь часы работы музея?', 'Сходи в интернет и узнай часы работы',
+    'Сверь в интернете выходные', 'Глянь на редите мнения про новую версию',
+    'А на реддите?', 'Что пишут об этом на Reddit?', 'Посмотри на GitHub открытые вопросы',
+    'Найди в интернете карты, которые работают без интернета']) {
+    assert.equal(webDirective(phrase), 'requested', phrase);
+    assert.equal(searchRequestIntent(phrase).explicitSearch, true, phrase);
+  }
+  for (const phrase of ['Не ищи в интернете, просто пошути', 'Не проверяй в интернете условия',
+    'Прошу не гуглить ничего', 'Без интернета переведи заголовок', 'Поищи в файле, а не в сети',
+    'Только по ссылке проверь утверждение', 'В сеть не ходи, придумай концовку']) {
+    assert.equal(webDirective(phrase), 'forbidden', phrase);
+    assert.equal(searchRequestIntent(phrase).explicitSearch, false, phrase);
+  }
+  for (const phrase of ['Переведи «поищи в интернете на Reddit» на английский',
+    'Перефразируй "проверь на сайте музея"', 'Ты уверен, что ты сова?', 'Поищи в приложенном тексте слово интернет',
+    'Он написал: «прогугли»', 'Напиши шутку про то, как я погуглил симптомы',
+    'Найди строку в таблице про Reddit', 'Я видел это на Reddit', 'Проверь орфографию', 'А что такое Reddit?']) {
+    assert.notEqual(webDirective(phrase), 'requested', phrase);
+    assert.equal(searchRequestIntent(phrase).explicitSearch, false, phrase);
+  }
+});
+
+test('named platforms constrain the lookup only when they are the requested source', () => {
+  for (const text of ['Почитай на Reddit, как чинили', 'Глянь на реддите', 'А на редите?', 'Что пишут на reddit.com?']) {
+    assert.deepEqual(searchRequestIntent(text).requiredDomains, ['reddit.com'], text);
+  }
+  assert.deepEqual(searchRequestIntent('Переведи «Поищи на реддите»').requiredDomains, []);
+  assert.deepEqual(searchRequestIntent('Расскажи шутку про Reddit').requiredDomains, []);
+});
+
+test('web intent keeps data boundaries even when the planner would broaden a request', () => {
+  const { webDirective, usableQuery, sourceReadForbidden } = require('../src/utils/content-policy');
+  for (const phrase of ['Только по этой ссылке', 'Не используй интернет', 'Не лезь в сеть', 'Без поиска в сети',
+    'Поищи только в этом файле', 'Не гугли, даже если на сайте есть ответ', 'Не ищи ничего, просто расскажи']) {
+    assert.equal(webDirective(phrase), 'forbidden', phrase);
+  }
+  for (const phrase of ['Переведи «глянь на Reddit»', 'Назови синонимы слова «гуглить»',
+    'Покажи в тексте фразу на сайте школы', 'Придумай мем о том, как в интернете все советуют',
+    'Расскажи смешную историю про мою команду на GitHub', 'Поищи опечатку в сообщении про оплату онлайн']) {
+    assert.notEqual(webDirective(phrase), 'requested', phrase);
+  }
+  assert.equal(sourceReadForbidden('Не используй интернет, только приложенный текст'), true);
+  assert.equal(sourceReadForbidden('Прочитай только эту страницу. Не гугли'), false);
+  assert.equal(usableQuery('https://x.com/fictional/status/1234567890123456789', {}), true);
+  assert.equal(usableQuery('https://x.com/fictional/status/1234567890123456789?token=abc', {}), false);
+  assert.equal(usableQuery('данные e-mail observer@sample.invalid', {}), false);
+  assert.equal(usableQuery('Отчёт Антона: паспорт участника 1234 567891', {}), false);
+  assert.equal(usableQuery('закрытый текст в переписке, никому не показывать', {
+    history: 'Собеседник [участник 1]: закрытый текст в переписке, никому не показывать' }), false);
+  assert.equal(usableQuery('ссылка https://t.me/c/123/23', {}), false);
+});

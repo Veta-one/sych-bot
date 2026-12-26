@@ -39,15 +39,17 @@ Auto-deployment triggers on push to `main` via GitHub Actions (`.github/workflow
    ```
 5. GitHub Actions автоматически деплоит на сервер — бот пересобирается для тестирования
 
-## Group conversation (1.17.2)
+## Conversation and source selection (1.18.0)
 
-The current request and the model's web field distinguish explicit search, a restriction to supplied material and ordinary conversation. When a requested search lacks a query, recover only a public query under the planning deadline. Never send the raw follow-up or history as a fallback search. Keep links-only, strict review and supplied-only decisions separate.
+Ordinary groups and the owner's normal direct chat use a combined reply or action via responsePolicy.groupChat or ownerChat. Keep strict publication, billing and hidden work on their own path. Don't add a verifier to ordinary dialogue or to short lookups. A request for detail concerns length. Use verify for a contested claim, consequential advice or a real investigation.
+
+The current turn sets web permission and platform constraints. Quoted instructions are data. A condensed public topic can come from the plan or a self-contained explicit command. Never append chat, reply text or an attachment to a search as a backup. Apply usableQuery to the first plan, conditional recovery and follow-ups. A prohibition on opening a link also applies to strict routes, image downloads and video readers.
 
 For ordinary text web answers the primary receives up to 2100 characters per search result. After at most 8.5 seconds of writing or on primary failure, Gemini can answer from smaller excerpts of the same results. For a second failure or delay, Gemini 3.5 Flash Lite can take the same compact request. All writers share one deadline and stop after the first valid answer. No extra search or duplicate delivery. A complete failure keeps a visible status before the original source list.
 
-Ordinary group and supergroup requests opt in via responsePolicy.groupChat. Strict publication, billing and hidden work retain the existing path. The first MAIN_MODEL JSON turn returns either a complete reply or an action with an independent length preference. Use the existing source context and latest reply. Avoid per-topic classifiers. The compatibility planner described below runs outside groups or on a failed decision.
+The group-chat.js decision distinguishes reply, clarify, read, search, links and verify. Keep clarification in the originating topic and author scope. conversation-state.js stores a bounded history for each room. attachment-context.js holds short-lived file pointers. Preserve owner scope, silence, forget and paid-message boundaries. Report only anonymous route, timing and available usage totals. Attempts without a reported price are not free usage estimates.
 
-src/services/group-chat.js handles reply, clarify, search, read, links and verify. Since 1.17.1 distinguish facts already given from missing external facts and an unidentified subject. A clarification is terminal for this turn and exposes only the question. Search/read use collectOnly in research.js with bounded input and a single synthesis selecting source and image IDs. No separate claims review or final audit for this route. Quick synthesis shares 32 seconds from entry (50 for detailed), excluding any guarantees for video processing or provider failure. Gemini 3.1 Flash Lite backs up group JSON calls. A detailed external search is promoted to verify. Full verification still uses RESEARCH_MODEL and the existing evidence and answer checks. See test/ai-research.test.js and test/conversation-routing.test.js.
+Quick synthesis still shares 32 seconds from entry (50 for detailed answers). An ordinary verification shares 45 seconds across planning, collection, drafting and review, or 90 for a detailed investigation. Video, file processing and Telegram transport have their own limits. Collection distinguishes not_started, timeout, failed, empty and success. A URL alone is not readable material. Keep page text and snippets distinct and retain the actual supplied post ID for quotation. Open lists are for link requests and recoverable failures. Successful answers show the sources used. Test the end-to-end route via test/ai-research.test.js, test/research-collection.test.js and test/conversation-routing.test.js.
 
 ## Architecture
 

@@ -30,6 +30,37 @@ function successResponse(text = 'Фактический конспект рол�
 
 test.beforeEach(() => clearYoutubeGeminiCache());
 
+test('a visual question inspects the chosen moment and cannot reuse a different frame', async () => {
+  const first = buildYoutubeGeminiPlan(VIDEO_URL, 'Какого цвета куртка ведущего?');
+  const other = buildYoutubeGeminiPlan(VIDEO_URL.replace('3185s', '120s'), 'Какого цвета куртка ведущего?');
+  assert.notEqual(first.cacheKey, other.cacheKey);
+  const explicit = buildYoutubeGeminiPlan(VIDEO_URL, 'Что написано на экране на 30:45?');
+  assert.equal(explicit.requestedStartSeconds, 1845);
+  let requests = 0;
+  const result = await requestYoutubeGeminiAnalysis('synthetic', explicit, { fetchFn: async (_url, init) => {
+    requests++;
+    const body = JSON.parse(init.body);
+    assert.equal(body.contents[0].parts[0].video_metadata.start_offset, '1845s');
+    return successResponse('На табличке видно слово «Выход».');
+  } });
+  assert.equal(requests, 1);
+  assert.equal(getCachedYoutubeGeminiAnalysis(first), null);
+  const context = buildYoutubeGeminiPromptContext(result);
+  assert.match(context, /30:45/);
+  assert.match(context, /Выход/);
+  assert.doesNotMatch(context, /весь ролик|до конца/i);
+});
+
+test('missing visual evidence is not turned into an answer or saved to cache', async () => {
+  const plan = buildYoutubeGeminiPlan(VIDEO_URL, 'Какого цвета куртка ведущего?');
+  const analysis = await requestYoutubeGeminiAnalysis('synthetic', plan, {
+    fetchFn: async () => successResponse('FRAME_UNAVAILABLE'),
+  });
+  assert.equal(analysis.framesUnavailable, true);
+  assert.equal(analysis.text, '');
+  assert.equal(getCachedYoutubeGeminiAnalysis(plan), null);
+});
+
 test('Gemini plan analyzes the whole video unless the user explicitly selects the timestamp', () => {
   const whole = buildYoutubeGeminiPlan(VIDEO_URL, 'Сыч, о чём это видео?', {
     model: 'gemini-test',

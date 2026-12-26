@@ -342,7 +342,8 @@ test('hidden input is intercepted before observer buffers and never leaks to a s
   const publicCall = h.state.answers[privateAnswers];
   assert.equal(publicCall.private, false);
   assert.ok(publicCall.history.some(entry => entry.text === 'public-before'));
-  assert.ok(publicCall.history.some(entry => entry.text === 'Сыч, public-after'));
+  assert.equal(publicCall.input.text, 'Сыч, public-after');
+  assert.equal(publicCall.history.some(entry => entry.text === publicCall.input.text), false);
   assert.equal(JSON.stringify(publicCall.history).includes(SECRET), false);
   assert.equal(JSON.stringify(publicCall.history).includes('synthetic-answer'), false);
   assert.equal(h.state.publicEffects.some(effect => ['analyzeBatch', 'analyzeChatProfile'].includes(effect.name)), false,
@@ -1064,4 +1065,20 @@ test('public help does not expose hidden owner commands for either owner or othe
     assert.equal(h.state.publications.length, 0);
     assert.equal(h.state.answers.length, 0);
   }
+});
+
+test('ask and say read and publish public context only inside their own forum topic', async () => {
+  const h = harness({integration:true, answer:async call => call.private ? 'topic_one_public' : 'regular'});
+  const publicInput=(id,thread,text)=>h.process({ephemeral_message_id:undefined,message_id:id,
+    is_topic_message:true,message_thread_id:thread,text});
+  await publicInput(30,10,'topic_one');
+  await publicInput(31,20,'topic_two');
+  await h.process({text:'/ask вопросы',message_thread_id:10,is_topic_message:true});
+  assert.ok(h.state.answers.at(-1).history.some(m=>m.text==='topic_one'));
+  assert.ok(!h.state.answers.at(-1).history.some(m=>m.text==='topic_two'));
+  await h.process({text:'/say текст',message_thread_id:10,is_topic_message:true});
+  await publicInput(32,20,'Сыч, продолжим');
+  assert.ok(!h.state.answers.at(-1).history.some(m=>m.text==='topic_one_public'));
+  await publicInput(33,10,'Сыч, продолжим');
+  assert.ok(h.state.answers.at(-1).history.some(m=>m.text==='topic_one_public'));
 });

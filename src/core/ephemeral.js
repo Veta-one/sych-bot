@@ -195,7 +195,7 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         readMedia(bot, { ...msg, text, caption: text }, 'Изображение из твоего запроса'),
         readMedia(bot, source, 'Изображение сообщения, на которое ты ответил'),
       ])).filter(Boolean);
-      const publicHistory = (getPublicHistory(msg.chat.id) || []).slice(-20).map(entry => ({ ...entry }));
+      const publicHistory = (getPublicHistory(msg.chat.id, msg) || []).slice(-20).map(entry => ({ ...entry }));
       const input = { sender: msg.from.first_name || 'Владелец', text: text || 'Разбери сообщение или изображение, на которое я ответил.', replyText: sourceText };
       // Private text never enters the public source cache. A /say request may
       // read its current public reply, never a previous /ask origin.
@@ -232,7 +232,7 @@ function createEphemeralHandler({ config, storage, ai, sendRich, download, getPu
         const published = await runPrivateWork(() => withTimeout(
           publishMessage(bot, msg, answer, target), 15000, 'Public delivery'));
         if (!Number.isSafeInteger(published?.messageId) || published.messageId <= 0) throw new Error('PUBLICATION_UNCONFIRMED');
-        onPublicMessage(msg.chat.id, published.text);
+        onPublicMessage(msg.chat.id, published.text, msg);
         await reply({ markdown: '🦉 Написал в общий чат.' });
         return true;
       }

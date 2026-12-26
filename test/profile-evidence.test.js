@@ -8,6 +8,57 @@ const messages = [
   { userId: 1, messageId: 13, name: 'А', text: 'Меня зовут Пётр.', isForwarded: true },
 ];
 
+test('partial evidence retains the whole sentence with negation, conditions and time', () => {
+  for (const [source, quote, expected] of [
+    ['Я не люблю кофе.', 'люблю кофе', 'Я не люблю кофе.'],
+    ['Раньше я жил в Уфе, теперь в Омске.', 'я жил в Уфе', 'Раньше я жил в Уфе, теперь в Омске.'],
+    ['Привет! Если всё получится, я поеду в Омск. А ты?', 'я поеду в Омск', 'Если всё получится, я поеду в Омск.'],
+    ['Я не\nлюблю кофе.', 'люблю кофе', 'Я не\nлюблю кофе.'],
+  ]) {
+    const result = evidence.validateProfileUpdates({ 1: { evidence: [{ messageId: 7, quote }] } },
+      [{ userId: 1, messageId: 7, text: source, date: 1791700000 }]);
+    assert.deepEqual(result[1].factEvidence, [{ userId: '1', messageId: '7', quote: expected, date: 1791700000 }]);
+  }
+});
+
+test('an ambiguous or overlong sentence cannot become a misleading fragment', () => {
+  const proposal = { 1: { evidence: [{ messageId: 7, quote: 'люблю кофе' }] } };
+  for (const input of [
+    { text: 'Я люблю кофе. А ты говоришь, что я не люблю кофе.' },
+    { text: 'Я не люблю кофе. '.repeat(2) },
+    { text: 'Я ' + 'очень '.repeat(120) + 'не люблю кофе.' },
+    { text: 'Я люблю кофе.', forward_origin: { type: 'user' } },
+    { text: 'Я люблю кофе.', forward_from_chat: { id: -10 } },
+  ]) {
+    assert.deepEqual(evidence.validateProfileUpdates(proposal, [{ userId: 1, messageId: 7, ...input }]), {});
+  }
+});
+
+test('newer explicit corrections replace conflicting self-reports without erasing unrelated evidence', () => {
+  const q = (n, quote) => ({ userId: '1', messageId: String(n), quote });
+  const first = [q(20, 'Я живу в Уфе.'), q(21, 'Я люблю кофе.'), q(22, 'Я люблю шахматы.')];
+  const corrections = [q(24, 'Уже не живу в Уфе.'), q(25, 'Я больше не люблю кофе.')];
+  const merged = evidence.mergeProfileEvidence(first, corrections, 1);
+  assert.deepEqual(merged, [first[2], ...corrections]);
+  assert.deepEqual(evidence.mergeProfileEvidence(merged, first, 1), merged, 'late older observations must not resurrect stale facts');
+  assert.deepEqual(evidence.mergeProfileEvidence([first[0]], [q(29, 'Теперь я живу в Омске.')], 1),
+    [q(29, 'Теперь я живу в Омске.')]);
+  for (const quote of ['Раньше я жил в Уфе, теперь в Омске.', 'Я переехала в Казань.',
+    'Я больше не живу в Уфе, я переехал в Казань.']) {
+    assert.deepEqual(evidence.mergeProfileEvidence([first[0]], [q(29, quote)], 1), [q(29, quote)], quote);
+  }
+  const house = q(19, 'Я живу в доме с садом.');
+  assert.deepEqual(evidence.mergeProfileEvidence([house], [first[0]], 1), [house, first[0]]);
+  const profile = evidence.profileSourceData({ userId: '1', factEvidence: [...first, ...corrections], location: 'Уфа' });
+  assert.deepEqual(profile.selfReports, merged);
+  assert.notEqual(profile.unverifiedLegacy.location, 'Уфа');
+  for (const neutral of ['Я не живу в Омске.', 'Если я живу в Омске, что с налогами?', 'А я живу в Омске?',
+    'Мой друг сказал: «Я живу в Омске».', 'Раньше я жил в Омске.']) {
+    const kept = evidence.mergeProfileEvidence(first, [q(30, neutral)], 1);
+    assert.ok(kept.some(item => item.messageId === '20'), neutral);
+  }
+});
+
 test('background events are bound to the author and message, never to model biographies or absolute scores', () => {
   const result = evidence.validateProfileUpdates({
     1: { relationship: 100, events: [{ messageId: 11, delta: 1, attitude: 'Помогает чату' },

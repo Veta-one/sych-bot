@@ -219,3 +219,96 @@ test('recent public origin reuse requires an explicit short criticism with no ne
   now += 5 * 60 * 1000;
   assert.equal(links.getRecentSource(critique, 184), null);
 });
+
+test('short clarification is consumed once and expires in two minutes independently of explicit replies',()=>{
+  let now=1000;
+  const f=new ConversationFollowups({now:()=>now});
+  const first=question();
+  const next=question({message_id:12,text:'Томск'});
+  const arm=()=>{
+    const token=f.begin(first,123,{botId:888});
+    f.confirm(token,11,{question:'В каком городе?'});
+    f.finish(token);
+  };
+  arm();
+  assert.equal(f.takeClarification(next,124,false),null);
+  assert.equal(f.takeClarification(next,123,false)?.question,'В каком городе?');
+  assert.equal(f.takeClarification(next,123,false),null);
+  arm();
+  now+=119999;
+  assert.equal(f.takeClarification(next,123,false)?.question,'В каком городе?');
+  arm();
+  now+=120000;
+  assert.equal(f.takeClarification(next,123,false),null);
+  assert.ok(f.get(reply(first),123));
+});
+
+test('attachment pointers expire promptly, are scoped and are removed by deletion and reset',()=>{
+  let now=1000;
+  const f=new ConversationFollowups({now:()=>now,maxEntries:2});
+  const file={id:'synthetic'};
+  const a=question({text:'',message_id:40});
+  f.rememberFile(a,1,file);
+  assert.equal(f.recentFile(question(),1),file);
+  assert.equal(f.recentFile(question({business_connection_id:'2'}),1),null);
+  assert.equal(f.recentFile(question({from:{id:5}}),1),null);
+  assert.equal(f.recentFile(reply(a),1),null);
+  now+=90000;
+  assert.equal(f.recentFile(question(),1),null);
+  f.rememberFile(a,1,file);
+  f.forgetUser(a.from.id);
+  assert.equal(f.recentFile(question(),1),null);
+  f.rememberFile(a,1,file);
+  f.forgetChat(a.chat.id);
+  assert.equal(f.recentFile(question(),1),null);
+});
+
+test('image URL access needs a specific visual request and respects an explicit refusal',()=>{
+  const { imageRequest }=require('../src/utils/public-image');
+  const url='https://images.example.org/test.png?size=12';
+  for (const text of ['переведи подпись','не открывай ссылку, опиши картинку','не смотри фото','без интернета','объясни термин',
+    'что значит слово фото','объясни выражение «опиши картинку»','не используй интернет, опиши фото']) {
+    assert.equal(imageRequest(text+' '+url),null,text);
+  }
+  assert.equal(imageRequest('Сыч, что на фото? '+url),url);
+  assert.equal(imageRequest('Опиши фотографию',url),url);
+  assert.equal(imageRequest('Прочитай эту страницу https://example.org/article'),null);
+});
+
+test('URL images use the validated address in the real socket lookup and never follow a redirect', async()=>{
+  const { readImage } = require('../src/utils/public-image');
+  const { PassThrough }=require('node:stream');
+  const { EventEmitter }=require('node:events');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jKqkAAAAASUVORK5CYII=', 'base64');
+  const url='https://images.example.org/test.png?size=12';
+  const fetch=async ({address='8.8.8.8',status=200,bytes=png,headers={},target=url}={})=>{
+    let calls=0;
+    const get=(uri,options,done)=>{
+      calls++;
+      assert.equal(uri.href,url);assert.equal(options.agent,false);
+      const req=new EventEmitter();
+      process.nextTick(()=>options.lookup(uri.hostname,{family:4},(err,ip)=>{
+        if(err)return req.emit('error',err);
+        assert.equal(ip,'8.8.8.8');
+        const res=new PassThrough();
+        Object.assign(res,{statusCode:status, headers:{'content-type':'image/png',...headers}});
+        done(res);res.end(bytes);
+      }));
+      return req;
+    };
+    const result=await readImage(target,{get,lookup:(_host,_options,cb)=>cb(null,address,4)});
+    assert.equal(calls,1);
+    return result;
+  };
+  const success=await fetch();
+  assert.ok(success.buffer.equals(png));assert.equal(success.mimeType,'image/png');
+  for(const entry of [{address:'127.0.0.1'},{address:'10.0.0.12'},{address:'169.254.1.1'},{address:'192.168.10.8'},
+    {status:302,headers:{location:url}},{headers:{'content-length':'12000000'}},{bytes:Buffer.from('not an image')},
+    {target:'http://images.example.org/test.png'},{target:'https://127.0.0.1/test.png'},
+    {target:'https://localhost/test.png'},{target:'https://images.example.org:8080/test.png'},
+    {target:'https://user:pass@images.example.org/test.png'},{target:'https://[::1]/test.png'},
+    {address:'224.0.0.1'},{address:'100.64.0.1'},{address:'198.18.1.1'},{address:'172.17.10.1'},
+    {headers:{'content-type':'image/jpeg'}},{headers:{'content-encoding':'gzip'}},{bytes:Buffer.alloc(8*1024*1024+1)}]){
+    await assert.rejects(fetch(entry),/IMAGE_/);
+  }
+});

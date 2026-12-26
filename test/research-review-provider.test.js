@@ -30,6 +30,7 @@ function harness({ mode = 'auto', primary = true, native = false } = {}) {
     console: { log: (...args) => logs.push(args.join(' ')), warn: (...args) => logs.push(args.join(' ')), error: (...args) => logs.push(args.join(' ')) } };
   const asyncModule = load('utils/async.js', {}, runtime);
   const research = load('services/research.js', { '../utils/async': asyncModule,
+    './source-excerpts': require('../src/services/source-excerpts'), './source-scope': require('../src/services/source-scope'),
     '../utils/quotes': require('../src/utils/quotes'), 'markdown-it': require('markdown-it') }, runtime);
   const config = { geminiKeys: [], mainModel: 'synthetic-review-model', researchReviewProvider: mode };
   const prompts = load('core/prompts.js', { '../config': config });

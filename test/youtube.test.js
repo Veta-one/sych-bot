@@ -11,7 +11,69 @@ const {
   isYouTubeUrl,
   selectYoutubeTranscriptMaxChars,
   shouldUseYoutubeStartOffset,
+  requiresVideoFrames,
 } = require('../src/services/youtube');
+
+test('a requested timestamp keeps neighbouring lines even in a two-hour transcript and after a cache hit', async () => {
+  const rows = Array.from({ length: 1440 }, (_, i) => ({
+    offset: i * 5, duration: 5, lang: 'ru',
+    text: 'Строка ' + i + '. ' + 'Обсуждаем детали маршрута до ближайшей остановки.',
+  }));
+  let fetches = 0;
+  const options = {
+    maxChars: 25000,
+    transcriptFetcher: async () => { fetches++; return rows; },
+    metadataFetcher: async () => ({}),
+  };
+  const url = 'https://youtu.be/Q1234567890?t=1845';
+  const overview = await getYoutubeContext(url, { ...options, question: 'Перескажи весь ролик' });
+  assert(overview.text.includes('Строка 0.'));
+  assert(overview.text.includes('Строка 1428.'));
+  const focus = await getYoutubeContext(url, { ...options, question: 'Что сказано с этого места?' });
+  assert.ok(focus.text.includes('[30:45] Строка 369.'));
+  assert.ok(focus.text.indexOf('Строка 368.') < focus.text.indexOf('Строка 369.'));
+  assert.ok(focus.text.includes('Строка 368.'));
+  assert.ok(focus.text.indexOf('Строка 370.') > focus.text.indexOf('Строка 369.'));
+  assert.ok(focus.text.length <= options.maxChars);
+  const explicit = await getYoutubeContext(url, { ...options, question: 'А что на 1:30:45?' });
+  assert.ok(explicit.text.includes('[1:30:45] Строка 1089.'));
+  assert.ok(explicit.text.length <= options.maxChars);
+  assert.equal(fetches, 1, 'a different selection of an already cached transcript needs no fetch');
+});
+
+test('compact timestamp windows retain the target with millisecond offsets and identify missing subtitles', async () => {
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    offset: i * 5000, duration: 5000, text: 'Реплика ' + i + ' ' + 'слово '.repeat(15),
+  }));
+  const options = { maxChars: 1000, question: 'Что говорят с этого момента?',
+    transcriptFetcher: async () => rows, metadataFetcher: async () => ({}) };
+  const result = await getYoutubeContext('https://youtu.be/Q1234567891?t=3m25s', options);
+  assert.ok(result.text.includes('[3:25] Реплика 41 '));
+  assert.ok(result.text.length <= 1000);
+  const outside = await getYoutubeContext('https://youtu.be/Q1234567891?t=7000', options);
+  assert.equal(outside.focusUnavailable, true);
+  assert.match(buildYoutubePromptContext(outside), /нет субтитров/i);
+});
+
+test('visible details need frames, while speech, summaries and quotes can use subtitles', () => {
+  for (const q of ['Какого цвета куртка ведущего?', 'Что написано на экране на 3:21?',
+    'Что видно в кадре?', 'Во что одета ведущая?', 'Какая надпись на футболке?']) {
+    assert.equal(requiresVideoFrames(q), true, q);
+  }
+  for (const q of ['О чём видео?', 'Что он говорит о цвете куртки?', 'Какого цвета, по словам автора, машина?',
+    'Перескажи видео «Как выглядит снежный барс»', 'Перескажи с этого места', 'Что сказано на 30:45?', 'Объясни последнюю реплику']) {
+    assert.equal(requiresVideoFrames(q), false, q);
+  }
+});
+
+test('a repeated line remains visible at its own requested instant', () => {
+  const result = compactTranscript([
+    { offset: 0, duration: 5, text: 'Повторяю.' },
+    { offset: 60, duration: 5, text: 'Повторяю.' },
+    { offset: 110, duration: 5, text: 'Теперь дальше.' },
+  ], 1200, 60);
+  assert.match(result.text, /\[1:00\] Повторяю\./);
+});
 
 test('YouTube URL parser supports watch, short and youtu.be links without host spoofing', () => {
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=FV_Sq3NxxPQ&t=3185s'), 'FV_Sq3NxxPQ');

@@ -36,6 +36,107 @@ test('missing, invalid and past times are not silently defaulted or rolled forwa
 });
 
 const plan = { intent: 'schedule', reminderText: 'Купить молоко', timeSource: 'request', timeQuotes: ['завтра в 12'] };
+test('a time before the reminder verb applies to the notification, not to an immediate recall', () => {
+  for (const [when, targetTime] of [
+    ['завтра в 09:00', '2026-09-26T04:00:00.000Z'],
+    ['через полчаса', '2026-09-25T05:30:00.000Z'],
+    ['в понедельник в 17:00', '2026-09-28T12:00:00.000Z'],
+  ]) {
+    const userText = 'Сыч, ' + when + ' напомни, что надо купить хлеб';
+    assert.equal(isRecallQuestion(userText), false, userText);
+    const d = resolveReminderDecision({ ...plan, timeQuotes: [when], reminderText: 'надо купить хлеб' }, { userText, now });
+    assert.equal(d.targetTime, targetTime);
+    assert.match(d.reminderText, /надо купить хлеб/);
+  }
+  assert.equal(isRecallQuestion('Сыч, а завтра? Напомни, что мы решили.'), true);
+});
+
+test('the reminder subject comes from the request even if the draft omitted a negation', () => {
+  const d = resolveReminderDecision(plan, { userText: 'Сыч, напомни завтра в 12 не покупать молоко и взять хлеб', now });
+  assert.equal(d.kind, 'schedule');
+  assert.equal(d.reminderText, 'не покупать молоко и взять хлеб');
+  const noSubject = resolveReminderDecision(plan, { userText: 'Сыч, напомни мне завтра в 12, пожалуйста', now });
+  assert.equal(noSubject.kind, 'clarify');
+  assert.equal(resolveReminderDecision(plan, { userText: 'Сыч, напомни, пожалуйста, мне завтра в 12', now }).kind, 'clarify');
+});
+
+test('named local zones use the requested day and show the clock where the user asked', () => {
+  const schedule = (time, reference = now) => resolveReminderDecision({ ...plan, timeQuotes: [time] },
+    { userText: 'Сыч, напомни ' + time + ' купить молоко', now: reference });
+  const novosibirsk = schedule('завтра в 10:00 по Новосибирску');
+  assert.equal(novosibirsk.targetTime, '2026-09-26T03:00:00.000Z');
+  assert.match(reminderConfirmation(novosibirsk), /26\.09\.2026.*10:00.*Новосибирск.*UTC\+7/);
+  assert.equal(schedule('завтра в 10:00 по новосибирскому времени').targetTime, novosibirsk.targetTime);
+  const offset = schedule('завтра в 10:00 UTC+05:30');
+  assert.equal(offset.targetTime, '2026-09-26T04:30:00.000Z');
+  assert.match(reminderConfirmation(offset), /26\.09\.2026.*10:00.*UTC\+5:30/);
+  assert.equal(schedule('завтра в 10:00 по Новосибирску', Date.parse('2026-09-25T18:00:00Z')).targetTime,
+    '2026-09-27T03:00:00.000Z');
+  assert.match(reminderConfirmation(schedule('завтра в 10:00 МСК')), /26\.09\.2026.*10:00.*Москва.*UTC\+3/);
+  assert.equal(schedule('завтра в 10:00 по Неведомску').kind, 'clarify');
+  assert.equal(schedule('завтра в 10:00 по местному времени').kind, 'clarify');
+  for (const expr of ['завтра в 10:00 UTC+05:90', 'завтра в 10:00 GMT+14:30', 'завтра в 10:00 UTC+2 МСК']) {
+    assert.equal(schedule(expr).kind, 'clarify', expr);
+  }
+});
+
+test('partial clock and calendar quotes cannot silently move an alarm', () => {
+  for (const [original, quoted] of [
+    ['послезавтра в 12', 'завтра в 12'],
+    ['в понедельник в 17:00', 'в 17:00'],
+    ['в 17:00 по Новосибирску', 'в 17:00'],
+    ['завтра в 21:00', 'завтра в 21'],
+    ['завтра в 12:45', 'завтра в 12'],
+    ['завтра в 7 вечера', 'завтра в 7'],
+    ['26 сентября в 18:00', 'в 18:00'],
+    ['после 17:00', '17:00'],
+    ['после 17:00', 'после 17:00'],
+    ['в 17:00 или 18:00', 'в 17:00 или 18:00'],
+    ['в 17 или 18', 'в 17 или 18'],
+    ['завтра в 19:00 по тбилиси', 'завтра в 19:00'],
+    ['завтра в 7 не', 'завтра в 7 не'],
+    ['завтра в 19', 'завтра в 1'],
+    ['через 1 час 30 минут', 'через 1 час'],
+    ['через час и пять минут', 'через час'],
+  ]) {
+    const d = resolveReminderDecision({ ...plan, timeQuotes: [quoted] }, {
+      userText: 'Сыч напомни ' + original + ' купить молоко', now,
+    });
+    assert.equal(d.kind, 'clarify', original);
+  }
+});
+
+test('a follow-up can resolve an unknown city and fixed offsets in posts are not extra events', () => {
+  const d = resolveReminderDecision({ ...plan, timeQuotes: ['завтра в 14:30', 'UTC+7'] }, {
+    userText: 'Сыч, напомни завтра в 14:30 по Неведомску купить хлеб\nУточнение пользователя: UTC+7', now,
+  });
+  assert.equal(d.targetTime, '2026-09-26T07:30:00.000Z');
+  assert.equal(d.reminderText, 'купить хлеб');
+  const keptCity = resolveReminderDecision({ ...plan, timeQuotes: ['завтра в 14:30 по Неведомску', 'UTC+7'] }, {
+    userText: 'Сыч, напомни завтра в 14:30 по Неведомску купить хлеб\nУточнение пользователя: UTC+7', now,
+  });
+  assert.equal(keptCity.targetTime, d.targetTime);
+  assert.equal(keptCity.reminderText, d.reminderText);
+  const event = resolveReminderDecision({ ...plan, timeSource: 'context', timeQuotes: ['завтра в 14:30 UTC+05:30'] }, {
+    userText: 'Сыч, напомни об этом', contextText: 'Встреча завтра в 14:30 UTC+05:30', contextDate: now, now,
+  });
+  assert.equal(event.targetTime, '2026-09-26T09:00:00.000Z');
+});
+
+test('an interval before a task stays distinct from the train departure in its subject', () => {
+  const d = resolveReminderDecision({ ...plan, timeQuotes: ['через 10 минут'] },
+    { userText: 'Сыч, напомни через 10 минут купить билеты на 13:00', now });
+  assert.equal(d.targetTime, '2026-09-25T05:10:00.000Z');
+  assert.equal(d.reminderText, 'купить билеты на 13:00');
+});
+
+test('a seasonal zone is computed on the event day and a repeated hour is ambiguous', () => {
+  const winter = parseReminderTime('5 декабря 2026 в 10:00 по Берлину', { now });
+  assert.equal(new Date(winter.timestamp).toISOString(), '2026-12-05T09:00:00.000Z');
+  assert.equal(parseReminderTime('25 октября 2026 в 02:30 по Берлину', { now }).issue, 'zone');
+  assert.equal(parseReminderTime('28 марта 2027 в 02:30 по Берлину', { now }).issue, 'zone');
+});
+
 test('direct recall questions cannot become timers even if the model guesses schedule', () => {
   for (const userText of ['Сыч, а напомни, сколько раз Путин участвовал в дебатах?', 'Сыч напомни, во сколько завтра стрим?', 'Напомни мне, пожалуйста, что мы решили?']) {
     assert.ok(isRecallQuestion(userText));

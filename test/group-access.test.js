@@ -5,8 +5,9 @@ const vm = require('node:vm');
 const test = require('node:test');
 process.env.TELEGRAM_BOT_TOKEN = '99:synthetic';
 
-function loadIndex({ member = { status: 'member' }, error, knownChats = {}, storageOverride } = {}) {
-  const calls = { processed: [], left: [], requests: [], notices: [], timers: [] };
+function loadIndex({ member = { status: 'member' }, error, requestError, knownChats = {}, storageOverride } = {}) {
+  const calls = { processed: [], left: [], requests: [], notices: [], timers: [], logs: [] };
+  const log = (...args) => calls.logs.push(args.join(' '));
   const handlers = {};
   let options;
   const bot = {
@@ -15,7 +16,11 @@ function loadIndex({ member = { status: 'member' }, error, knownChats = {}, stor
     async getMe() { return { id: 99, username: 'Sych_Test_Bot' }; },
     async getChatMember() { if (error) throw error; return member; },
     async leaveChat(chatId) { calls.left.push(chatId); return true; },
-    async _request(method, args) { calls.requests.push({ method, args }); return true; },
+    async _request(method, args) {
+      calls.requests.push({ method, args });
+      if (requestError) throw requestError;
+      return true;
+    },
   };
   const storage = storageOverride || {
     paths: {}, data: { chats: knownChats }, startAutomaticBackups() {},
@@ -38,10 +43,10 @@ function loadIndex({ member = { status: 'member' }, error, knownChats = {}, stor
       assert.ok(name.startsWith('./'), name);
       return require(path.join(__dirname, '../src', name));
     },
-    console: { log() {}, error() {}, warn() {} },
+    console: { log, error: log, warn: log },
     process: { env: {}, on() {}, exit() {} },
     setInterval(fn) { calls.timers.push(fn); return { unref() {} }; },
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, Date,
   });
   const message = extra => ({ chat: { id: -123, type: 'supergroup' }, from: { id: 2 },
     date: Math.floor(Date.now() / 1000), text: 'Сыч, привет', ...extra });
@@ -123,6 +128,211 @@ test('known groups are checked at startup', async () => {
 
 const { createGroupAccess } = require('../src/services/group-access');
 const quiet = { log() {}, error() {} };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const transient = () => Object.assign(new Error('synthetic disconnect'), { code: 'ECONNRESET' });
+
+test('one shared retry recovers an SDK transport failure without replaying group work', async () => {
+  const { TelegramBot } = require('node-telegram-bot-api');
+  const calls = [];
+  const bot = new TelegramBot('99:synthetic', { polling: false, request: {
+    async fetch(url, { body }) {
+      calls.push([new URL(url).pathname.split('/').pop(), ...new URLSearchParams(body).values()]);
+      if (calls.length === 1) throw new TypeError('fetch failed', { cause: transient() });
+      return Response.json({ ok: true, result: { status: 'member', user: { id: 1 } } });
+    }
+  } });
+  const access = createGroupAccess(bot, 1, { logger: quiet });
+  const results = await Promise.all(Array.from({ length: 20 }, () => access.check(-123)));
+  assert.ok(results.every(Boolean));
+  assert.deepEqual(calls, Array(2).fill(['getChatMember', '-123', '1']));
+});
+
+test('only transient owner errors permit a second lookup, never an exit on uncertainty', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const [error, count] of [
+    [transient(), 2], [{ response: { status: 502 } }, 2], [{ code: 'ETIMEDOUT' }, 2],
+    [new Error('ETIMEDOUT'), 1], [{ code: 'EFATAL' }, 1], [{ code: 'ABORT_ERR' }, 1],
+    [{ response: { body: { error_code: 429, parameters: { retry_after: 3 } } } }, 1],
+    [{ response: { status: 503, body: { parameters: { retry_after: 3 } } } }, 1],
+    [{ response: { status: 403, body: { error_code: 503 } } }, 1],
+    [{ response: { status: 503, body: { error_code: 403 } } }, 1],
+    [{ name: 'AbortError', response: { status: 503 } }, 1],
+    ...[400, 401, 403, 409].map(status => [{ response: { status }, cause: transient() }, 1]),
+    [{ response: { body: { description: 'CHAT_ADMIN_REQUIRED' } }, cause: transient() }, 1],
+  ]) {
+    let attempts = 0;
+    const pending = {};
+    const access = createGroupAccess({
+      async getChatMember() { attempts++; throw error; }
+    }, 1, { logger: quiet, pending });
+    const lookup = access.check(-123);
+    await flush();
+    t.mock.timers.tick(100);
+    assert.equal(await lookup, false);
+    assert.equal(attempts, count, JSON.stringify(error));
+    assert.deepEqual(pending, {});
+  }
+});
+
+test('retry shares the original deadline and has its own short ceiling', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const firstDuration of [0, 9500, 9999]) {
+    let attempts = 0;
+    let result;
+    const access = createGroupAccess({
+      async getChatMember() {
+        if (++attempts === 1) {
+          t.mock.timers.tick(firstDuration);
+          throw transient();
+        }
+        return new Promise(() => {});
+      },
+    }, 1, { logger: quiet });
+    const lookup = access.check(-123).then(allowed => { result = allowed; });
+    await flush();
+    t.mock.timers.tick(Math.min(100, 10000 - firstDuration));
+    await flush();
+    assert.equal(attempts, firstDuration === 9999 ? 1 : 2);
+    t.mock.timers.tick(Math.max(0, Math.min(1500, 9900 - firstDuration)));
+    await flush();
+    assert.equal(result, false, 'a retry cannot add time to the 10s owner check');
+    await lookup;
+  }
+});
+
+test('owner departure during backoff cancels the retry and leaves only once', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const f = loadIndex();
+  let attempts = 0;
+  f.bot.getChatMember = async () => { if (++attempts === 1) throw transient(); return { status: 'member' }; };
+  const first = f.handlers.message(f.message());
+  await flush();
+  await f.handlers.message(f.message({ left_chat_member: { id: 1 } }));
+  t.mock.timers.tick(100);
+  await first;
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.calls.left, [-123]);
+  assert.equal(f.calls.processed.length, 0);
+});
+
+test('a late successful response cannot authorize work or start a leave after the deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const status of ['member', 'left']) {
+    const f = loadIndex();
+    f.bot.getChatMember = async () => {
+      // Simulate a delayed event loop: a promise can settle before expired timers run.
+      t.mock.timers.setTime(Date.now() + 10001);
+      return { status, user: { id: 1 } };
+    };
+    await f.handlers.message(f.message());
+    assert.equal(f.calls.processed.length, 0);
+    assert.deepEqual(f.calls.left, []);
+  }
+});
+
+test('after retry only the confirmed owner status may authorize work or start a leave', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const user of [{ id: 1 }, { id: 2 }, null]) {
+    for (const status of ['member', 'left']) {
+      const f = loadIndex();
+      let attempts = 0;
+      f.bot.getChatMember = async () => {
+        if (++attempts === 1) throw transient();
+        return { status, user };
+      };
+      const check = f.handlers.message(f.message());
+      await flush();
+      t.mock.timers.tick(100);
+      await check;
+      assert.equal(attempts, 2);
+      assert.equal(f.calls.processed.length, Number(user?.id === 1 && status === 'member'));
+      assert.deepEqual(f.calls.left, user?.id === 1 && status === 'left' ? [-123] : []);
+    }
+  }
+});
+
+test('a retry covers only getChatMember, never a failed outgoing send or leaveChat', async () => {
+  const f = loadIndex({ requestError: transient() });
+  await assert.rejects(f.bot._request('sendMessage', { form: { chat_id: -123 } }), { code: 'ECONNRESET' });
+  assert.equal(f.calls.requests.length, 1);
+  let attempts = 0;
+  const pending = {};
+  const logs = [];
+  const access = createGroupAccess({
+    async leaveChat() { attempts++; throw transient(); }
+  }, 1, { pending, logger: { log: line => logs.push(line), error: line => logs.push(line) } });
+  await access.deny(-123, 'test-private-reason');
+  await access.retryExits();
+  assert.equal(attempts, 1);
+  assert.ok(pending['-123'].retryAt > 0);
+  assert.deepEqual(logs, ['[GROUP ACCESS] BLOCKED reason=DENIED', '[GROUP ACCESS] LEAVE_RETRY reason=TRANSPORT']);
+});
+
+test('a late retry from the previous stay cannot grant access or trigger an exit', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const status of ['member', 'left']) {
+    const f = loadIndex();
+    let attempts = 0;
+    let resolveRetry;
+    f.bot.getChatMember = async () => {
+      if (++attempts === 1) throw transient();
+      if (attempts === 2) return new Promise(resolve => { resolveRetry = resolve; });
+      return { status: 'member' };
+    };
+    const previous = f.handlers.message(f.message());
+    await flush();
+    t.mock.timers.tick(100);
+    await flush();
+    assert.equal(attempts, 2);
+    await f.handlers.my_chat_member({ chat: { id: -123 }, new_chat_member: { status: 'left' } });
+    await f.handlers.my_chat_member({ chat: { id: -123 },
+      old_chat_member: { status: 'left' }, new_chat_member: { status: 'member' } });
+    resolveRetry({ status });
+    await previous;
+    assert.equal(f.calls.processed.length, 0);
+    assert.deepEqual(f.calls.left, []);
+    await f.handlers.message(f.message());
+    assert.equal(f.calls.processed.length, 1);
+  }
+});
+
+test('a new removal supersedes invitations that are waiting for leaveChat', async () => {
+  const f = loadIndex();
+  let finishLeave;
+  f.bot.leaveChat = () => new Promise(resolve => { finishLeave = resolve; });
+  const leaving = f.handlers.message(f.message({ left_chat_member: { id: 1 } }));
+  const invitation = f.handlers.my_chat_member({ chat: { id: -123 },
+    old_chat_member: { status: 'left' }, new_chat_member: { status: 'member' } });
+  await f.handlers.my_chat_member({ chat: { id: -123 }, new_chat_member: { status: 'kicked' } });
+  finishLeave(true);
+  await Promise.all([leaving, invitation]);
+  await f.handlers.message(f.message());
+  assert.equal(f.calls.processed.length, 0);
+  assert.equal(f.storage.data.groupDeparted['-123'], true);
+});
+
+test('polling and access diagnostics contain only fixed codes, never Telegram payloads', async () => {
+  const personal = '99:synthetic @FakeSender private-body';
+  const failure = Object.assign(new Error(personal), { code: personal,
+    response: { body: { error_code: 403, description: personal } } });
+  const f = loadIndex({ error: failure });
+  f.handlers.polling_error(failure);
+  f.handlers.polling_error({ response: { status: 409 }, message: personal });
+  f.handlers.polling_error({ code: 'EFATAL', cause: transient() });
+  f.handlers.polling_error({ code: personal, message: personal });
+  await f.handlers.message(f.message({ chat: { id: -123, type: 'supergroup', title: personal } }));
+  f.bot.getBusinessConnection = async () => { throw failure; };
+  await f.handlers.business_message(f.message({ business_connection_id: personal, text: 'Сыч ' + personal }));
+  f.handlers.business_connection({ id: personal, user: { username: personal } });
+  f.handlers.deleted_business_messages({ chat: { id: -123 }, message_ids: [59876] });
+  const logs = f.calls.logs.join('\n');
+  assert.match(logs, /\[POLLING ERROR\] reason=FORBIDDEN/);
+  assert.match(logs, /\[POLLING ERROR\] reason=CONFLICT/);
+  assert.match(logs, /\[POLLING ERROR\] reason=TRANSPORT/);
+  assert.match(logs, /\[GROUP ACCESS\] CHECK_DEFERRED reason=FORBIDDEN/);
+  assert.equal(f.calls.notices.length, 1);
+  assert.doesNotMatch(logs + JSON.stringify(f.calls.notices), /synthetic|FakeSender|private-body|-123|59876|Sych_Test_Bot|Admin ID/);
+});
 
 test('a failed owner lookup suspends group work without leaving and recovers on a later check', async () => {
   const f = loadIndex({ error: new Error('ETIMEDOUT') });
@@ -171,7 +381,7 @@ test('rate limits block outbound operations until a successful fresh check witho
   }, 1, { logger: { log: line => logs.push(line), error: line => logs.push(line) } });
   await assert.rejects(access.requireAccess(-123), { code: 'GROUP_ACCESS_DENIED' });
   assert.equal(left, 0);
-  assert.deepEqual(logs, ['[GROUP ACCESS] CHECK_DEFERRED chat=-123 reason=RATE_LIMIT']);
+  assert.deepEqual(logs, ['[GROUP ACCESS] CHECK_DEFERRED reason=RATE_LIMIT']);
   failing = false;
   await access.requireAccess(-123);
 });
@@ -270,7 +480,7 @@ test('a stuck membership lookup times out and suspends work without leaving', as
   });
   assert.equal(await access.check(-123), false);
   assert.deepEqual(left, []);
-  assert.deepEqual(logs, ['[GROUP ACCESS] CHECK_DEFERRED chat=-123 reason=TIMEOUT']);
+  assert.deepEqual(logs, ['[GROUP ACCESS] CHECK_DEFERRED reason=TIMEOUT']);
 });
 
 test('a delayed successful lookup cannot override a block', async () => {

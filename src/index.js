@@ -8,7 +8,7 @@ const { sendRich, escapeHtml } = require('./utils/rich');
 const { createReminderDelivery } = require('./services/reminder-delivery');
 const { ensureOwnerEphemeralCommands } = require('./services/ephemeral-commands');
 const { isPrivateWork, runPrivateWork } = require('./utils/private-context');
-const { createGroupAccess } = require('./services/group-access');
+const { createGroupAccess, telegramFailureCode } = require('./services/group-access');
 const { createPrivateBilling } = require('./services/private-billing');
 
 
@@ -59,6 +59,7 @@ storage.data.groupDeparted ||= {};
 const observedGroupNames = new Map();
 const groupAccess = createGroupAccess(bot, config.adminId, {
   botId: config.botId,
+  logger: console,
   pending: storage.data.groupExitPending,
   notices: storage.data.groupExitNotices,
   departed: storage.data.groupDeparted,
@@ -191,21 +192,21 @@ async function getBusinessConnection(connectionId) {
 
 async function shouldProcessBusinessMessage(msg) {
   const connectionId = msg.business_connection_id;
-  const chatTitle = msg.chat?.title || msg.chat?.username || msg.chat?.first_name || msg.chat?.id;
-  const sender = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name || msg.from?.id;
   const text = msg.text || msg.caption || '';
   const hasTrigger = config.triggerRegex.test(text.toLowerCase());
-  const debugPrefix = `[BUSINESS DEBUG]\nchat=${chatTitle}\nfrom=${sender}\ntext="${text.slice(0, 120)}"\nconnection=${connectionId}`;
+  function skip(status, error) {
+    const diagnostic = `[BUSINESS] status=${status}` + (error ? ` reason=${telegramFailureCode(error)}` : '');
+    if (error) console.error(diagnostic);
+    else console.log(diagnostic);
+    if (hasTrigger) bot.sendMessage(config.adminId, diagnostic).catch(() => {});
+    return false;
+  }
 
   let connection;
   try {
     connection = await getBusinessConnection(connectionId);
   } catch (error) {
-    console.error(`[BUSINESS] Не смог получить connection ${connectionId}: ${error.message}`);
-    if (hasTrigger) {
-      bot.sendMessage(config.adminId, `${debugPrefix}\nstatus=connection_error\nerror=${error.message}`).catch(() => {});
-    }
-    return false;
+    return skip('connection_error', error);
   }
 
   const ownerId = connection?.user?.id;
@@ -213,25 +214,13 @@ async function shouldProcessBusinessMessage(msg) {
   const canReply = Boolean(rights.can_reply || connection?.can_reply);
 
   if (!connection || connection.is_enabled === false) {
-    console.log(`[BUSINESS] disabled chat=${chatTitle} owner=${ownerId || 'unknown'} trigger=${hasTrigger}`);
-    if (hasTrigger) {
-      bot.sendMessage(config.adminId, `${debugPrefix}\nstatus=disabled\nowner=${ownerId || 'unknown'}\ncan_reply=${canReply}`).catch(() => {});
-    }
-    return false;
+    return skip('disabled');
   }
   if (ownerId && Number(ownerId) !== Number(config.adminId)) {
-    console.log(`[BUSINESS] Игнорирую connection ${connectionId}: владелец ${ownerId} не админ ${config.adminId}`);
-    if (hasTrigger) {
-      bot.sendMessage(config.adminId, `${debugPrefix}\nstatus=wrong_owner\nowner=${ownerId}\nadmin=${config.adminId}`).catch(() => {});
-    }
-    return false;
+    return skip('wrong_owner');
   }
   if ((connection.rights || Object.prototype.hasOwnProperty.call(connection, 'can_reply')) && !canReply) {
-    console.log(`[BUSINESS] no can_reply chat=${chatTitle} owner=${ownerId || 'unknown'} trigger=${hasTrigger}`);
-    if (hasTrigger) {
-      bot.sendMessage(config.adminId, `${debugPrefix}\nstatus=no_can_reply\nowner=${ownerId || 'unknown'}`).catch(() => {});
-    }
-    return false;
+    return skip('no_can_reply');
   }
 
   return true;
@@ -255,7 +244,6 @@ const ai = require('./services/ai');
 ai.setBot(bot);
 
 console.log("Сыч запущен и готов пояснять за жизнь.");
-console.log(`Admin ID: ${config.adminId}`);
 console.log(`[VOICE] provider=${config.voiceTranscriptionProvider || 'google'}`);
 console.log(`[RESEARCH] review_provider=${config.researchReviewProvider || 'auto'}`);
 
@@ -263,9 +251,9 @@ storage.backupRetention = config.backupRetention;
 storage.startAutomaticBackups(config.backupIntervalMs);
 
 bot.getMe().then((me) => {
-  console.log(`[BOT] @${me.username || 'unknown'} business=${Boolean(me.can_connect_to_business)}`);
+  console.log(`[BOT] business=${Boolean(me.can_connect_to_business)}`);
 }).catch((err) => {
-  console.error(`[BOT] Не смог получить getMe: ${err.message}`);
+  console.error(`[BOT] GET_ME_FAILED reason=${telegramFailureCode(err)}`);
 });
 
 // Refresh only the owner's group menu. Do not delay incoming private requests.
@@ -287,19 +275,17 @@ setInterval(() => deliverReminders().catch(error => console.error(`[REMINDER TIC
 
 // Обработка ошибок поллинга
 bot.on('polling_error', (error) => {
-    console.error(`[POLLING ERROR] ${error.code}: ${error.message}`);
-    // Если ошибка "Conflict: terminated by other getUpdates", значит запущен второй экземпляр
-  });
+  console.error(`[POLLING ERROR] reason=${telegramFailureCode(error)}`);
+});
 
 bot.on('business_connection', (connection) => {
   businessConnections.set(connection.id, connection);
   const rights = connection.rights || {};
-  const user = connection.user?.username ? `@${connection.user.username}` : connection.user?.first_name || connection.user?.id;
-  console.log(`[BUSINESS] ${connection.is_enabled ? 'Подключен' : 'Отключен'}: ${user}, can_reply=${Boolean(rights.can_reply)}, id=${connection.id}`);
+  console.log(`[BUSINESS] enabled=${Boolean(connection.is_enabled)} can_reply=${Boolean(rights.can_reply)}`);
 });
 
-bot.on('deleted_business_messages', (update) => {
-  console.log(`[BUSINESS] Удалены сообщения: chat=${update.chat?.id}, ids=${update.message_ids?.join(',')}`);
+bot.on('deleted_business_messages', () => {
+  console.log('[BUSINESS] MESSAGES_DELETED');
 });
 
 bot.on('business_message', async (msg) => {

@@ -60,7 +60,7 @@ function isSourceRecheck(message) {
 
 // Original source material is data, never a bot-generated answer. Keep links
 // separately because Telegram text_link targets do not appear in captions/text.
-function buildSourceContext(message, { inheritedContext, botId } = {}) {
+function buildSourceContext(message, { inheritedContext, botId, omitCurrent = false } = {}) {
   const urls = [];
   const append = value => {
     if (typeof value !== 'string' || value.length > 2048 || urls.length >= MAX_SOURCE_URLS) return;
@@ -76,7 +76,7 @@ function buildSourceContext(message, { inheritedContext, botId } = {}) {
   const chain = publicChain(message, botId);
   // Once bound, preserve the original question/post instead of replacing it
   // with a recheck or repeating an erroneous bot answer as source evidence.
-  const texts = inheritedText ? [inheritedText] : chain.map(item =>
+  const texts = inheritedText ? [inheritedText] : chain.filter(item => !omitCurrent || item !== message).map(item =>
     String(item.text || item.caption || '').slice(0, MAX_SOURCE_CHARS)).filter(Boolean);
   for (const item of chain) collectUrls(item, append);
   const joined = texts.join('\n\n');
@@ -93,4 +93,39 @@ function sourceUserIds(message, botId) {
     .filter(id => /^[1-9]\d*$/.test(id)))];
 }
 
-module.exports = { buildSourceContext, sourceUserIds, isSourceRecheck, MAX_SOURCE_CHARS, MAX_SOURCE_URLS, MAX_REPLY_DEPTH };
+// A reply supplies an anchor, not permission to reread every old URL. Keep
+// the full question for future rechecks but send it only once in this turn.
+function turnSource(msg, botId, previous, question) {
+  const incoming = [];
+  collectUrls(msg, url => incoming.push(url));
+  const request = String(msg.text || msg.caption || '').slice(0, MAX_SOURCE_CHARS);
+  const combine = /сравн|сопостав|разниц|отлича|обе (?:ссылки|страницы)|оба (?:источника|сайта)|все ссылки|вместе с|compare|both/iu.test(request)
+    && (new Set(incoming).size < 2 || /предыдущ|прежн|из реплая|со стар|previous/iu.test(request))
+    && !/(?:не сравнивай|только (?:эту|новую)|вместо прежн)/iu.test(request);
+  const newFile = msg.photo || msg.document || msg.video;
+  // Supplying a missing attachment answers the pending task, even with no
+  // caption. Strip the previous URL so the old document isn't fetched again.
+  const supplying = Boolean(question && previous?.text && newFile && !incoming.length
+    && (!request.trim() || /^(?:вот|держи|это он[ао]?)[.! ]*$/iu.test(request.trim())));
+  if (supplying) {
+    previous = { text:previous.text.replace(/https?:\/\/\S+/gi,'').trim(), urls:[] };
+  }
+  const reset = !combine && !supplying && Boolean(incoming.length || newFile);
+  const source = reset ? { ...msg, reply_to_message: undefined } : msg;
+  const options = { botId, inheritedContext: reset ? null : previous };
+  const bound = buildSourceContext(source, options);
+  // The short answer is already the current text sent to the model. Bind it
+  // only for a later recheck, otherwise an agreed city/date disappears again.
+  const clarification = Boolean(question && previous?.text && !incoming.length && !newFile
+    && request.trim() && request.length <= 200 && !request.includes('?') && !isSourceRecheck(msg));
+  if (clarification && bound) {
+    const tail = '\n\nУточнение собеседника: ' + request.trim();
+    bound.text = bound.text.slice(0, MAX_SOURCE_CHARS - tail.length) + tail;
+  }
+  return {
+    reset, bound, clarification,
+    current: buildSourceContext(source, { ...options, omitCurrent: true }) || { text:'', urls:[] },
+  };
+}
+
+module.exports = { buildSourceContext, sourceUserIds, isSourceRecheck, turnSource, MAX_SOURCE_CHARS, MAX_SOURCE_URLS, MAX_REPLY_DEPTH };

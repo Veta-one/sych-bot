@@ -40,42 +40,24 @@ function hasSourceConstraint(message) {
   return /(?:по (?:данным|сведениям|котировкам|версии|информации)|согласно|на сайте|according to|as reported by)\s+\S|курс[^.!?\n]{0,30}\s(?:ЦБ(?: РФ)?|Банка России)(?!\p{L})/iu.test(text);
 }
 
-// Only a request in the current turn can force web use. The broader legacy
-// verification hint also matches banter and is intentionally not used here.
-function webDirective(message) {
-  const text = String(message || '').slice(0, 8000).toLowerCase()
-    .replace(/^\s*>.*$/gm, ' ').replace(/`{3}[\s\S]*?`{3}|`[^`\n]*`|«[^»]*»|“[^”]*”|"[^"]*"/g, ' ');
-  const web = /(?:в (?:интернет[еа]?|сети|вебе|поиске|гугле|яндексе)|по (?:сети|интернету)|на сайте|онлайн|\b(?:web|online|internet)\b)/u;
-  const local = /(?:в|на|по) (?:\p{L}+ ){0,2}(?:текст|файл|документ|код|письм|таблиц|переписк|чат|истори|сообщени|скрин|фото|картинк|вложени|статье|странице)/u;
-  // A location in a description ("maps that work offline") does not
-  // restrict the search verb. Let the model resolve ambiguous clauses.
-  if (/(?:не (?:ходи|лезь) в (?:сеть|интернет)|в интернет не ходи|не в (?:интернете|сети)|только по (?:этому |этой |данному )?(?:тексту|документу|странице|ссылке)|\b(?:no web|without searching)\b)/u.test(text)) return 'forbidden';
-  const offline = /(?<!\p{L})без (?:интернета|поиска|гугла)/u.test(text);
-  const action = /(?<!\p{L})(?:(?:по|за|на|про)?гугл(?:и(?:те|ть)?|ь|ани|ануть)|поищ(?:и(?:те)?|ешь|ем)|поискать|найди(?:те)?|ищи(?:те)?|(?:по)?смотр(?:и(?:те)?|еть|ишь)|глян(?:ь|ьте|уть)|(?:пере)?провер(?:ь(?:те)?|ить|ишь)|свер(?:ь(?:те)?|ить)|заглян(?:и|уть)|search|look up)(?!\p{L})/gu;
-  let requested = false;
-  for (const match of text.matchAll(action)) {
-    const before = text.slice(0, match.index);
-    const after = text.slice(match.index + match[0].length);
-    const google = match[0].includes('гугл');
-    if (!google && local.test(after)) continue;
-    if (!google && !web.test(text) && !/^поищ/u.test(match[0])) continue;
-    if (/(?<!\p{L})(?:как|умеешь|учись|слово|фраз[ау]|переведи|научись|зачем|я|сказал[аи]?|написал[аи]?|просил[аи]?|google)\s+$/u.test(before)) continue;
-    const negated = /(?<!\p{L})(?:не(?:\s+(?:надо|нужно|стоит|вздумай|просил|хочу|ничего)){0,2}|запрещаю|do not|don't)\s*$/u.test(before);
-    if ((negated && !/^\s+ли(?!\p{L})/u.test(after)) || /^\s+не (?:надо|нужно|стоит)/u.test(after)) return 'forbidden';
-    requested = true;
-  }
-  if (requested) return 'requested';
-  return offline ? 'forbidden' : 'auto';
+// Only the present instruction can opt into a public lookup. Discard quoted
+// speech, code, Telegram quotations and the contents of URLs before matching.
+function requestText(message) {
+  return typeof message !== 'string' ? '' : message.slice(0, 8000).toLowerCase()
+    .replace(/^\s*>.*$/gm, ' ').replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"|'[^'\n]*'/g, ' ')
+    .replace(/https?:\/\/([^/?#\s]+)[^\s]*/g, '$1').replace(/\s+/g, ' ').trim();
 }
 
-function searchRequestIntent(userMessage) {
-  // Only the user's bounded request is authoritative, never attached source text.
-  const text = typeof userMessage === 'string' ? userMessage.slice(0, 8000).toLowerCase() : '';
-  const empty = { explicitSearch: false, output: null, requiredDomains: [], requiredTimeRange: null };
-  const action = /(?<![а-яёa-z])(?:найди|найти|отыщи|поищи|ищи|подбери|посоветуй|порекомендуй|покажи|дай|пришли|сравни|проверь|search|find|recommend|look up)(?![а-яёa-z])/i.test(text);
+function sourceReadForbidden(message) {
+  const text = requestText(message);
+  return /(?<!\p{L})не\s+(?:(?:надо|нужно|стоит|хочу)\s+)?(?:открыва\p{L}*|открыть|чита\p{L}*|читать|переходи\p{L}*|переходить|заходи\p{L}*)/u.test(text)
+    || /(?:только (?:по|из) (?:моему? |этому |данному |присланному )?(?:текст[ау]|сообщени[яю]|заголовк[ау])|без (?:перехода|открытия) (?:по )?ссыл)/u.test(text)
+    || (webDirective(text) !== 'requested' && /(?:без интернета|не используй (?:интернет|сеть)|(?:не (?:ходи|лезь) в (?:сеть|интернет)|в (?:сеть|интернет) не ходи)|\bno web\b)/u.test(text));
+}
+
+function namedLocations(text) {
   const domains = [];
-  // A site is a constraint only when named as the place to search, not as a product.
-  const locations = /(?:^|[\s,(])(?:на|в|с|по(?:\s+(?:версии|мнению|обсуждениям))?|on|in|from)\s+(?:(?:сайте|сайта|платформе)\s+)?(?:https?:\/\/)?((?:[a-z0-9-]{1,63}\.){1,6}[a-z]{2,63}|github|гитхаб[еа]?|гит[еа]|reddit|редд?ит[еа]?)(?![а-яёa-z0-9.-])|(?:^|\s)site:((?:[a-z0-9-]{1,63}\.){1,6}[a-z]{2,63})(?![a-z0-9.-])/g;
+  const locations = /(?:^|[\s,(])(?:на|в|с|по(?:\s+(?:версии|мнению|обсуждениям))?|on|in|from)\s+(?:(?:сайте|сайта|платформе)\s+)?((?:[a-z0-9-]{1,63}\.){1,6}[a-z]{2,63}|github|гитхаб[еа]?|гит[еа]|reddit|редд?ит[еа]?)(?![а-яёa-z0-9-]|\.[а-яёa-z0-9-])|(?:^|\s)site:((?:[a-z0-9-]{1,63}\.){1,6}[a-z]{2,63})(?![a-z0-9-]|\.[a-z0-9-])/g;
   let siteQuery = false;
   for (const match of text.matchAll(locations)) {
     siteQuery ||= Boolean(match[2]);
@@ -85,9 +67,95 @@ function searchRequestIntent(userMessage) {
     if (domain.length <= 253 && domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))
       && !domains.includes(domain)) domains.push(domain);
   }
-  const web = /в (?:интернете|сети|вебе)|по интернету|\b(?:web|internet|online)\b/.test(text);
-  const namedSite = /(?:на|с)\s+сайт[еа]\s+\S/.test(text);
-  const explicitLocation = action && (web || domains.length > 0 || namedSite);
+  return { domains, siteQuery };
+}
+
+function webDirective(message) {
+  const text = requestText(message);
+  const { domains, siteQuery } = namedLocations(text);
+  const web = /(?:в (?:интернет[еа]?|сети|вебе|поиске|гугле|яндексе)|по (?:сети|интернету)|на сайте|онлайн|\b(?:web|online|internet)\b)/u;
+  const local = /(?:в|на|по|из) (?:\p{L}+ ){0,2}(?:текст|файл|документ|код|письм|таблиц|переписк|чат|истори|сообщени|скрин|фото|картинк|вложени|статье|странице|папке|диске)/u;
+  if (/(?:не используй (?:интернет|сеть)|только в (?:этом |этих |этой |приложенном )?(?:файле|тексте|документе|таблице|скриншоте|переписке)|не ищи ничего)/u.test(text)) return 'forbidden';
+  if (/(?:не (?:ходи|лезь|выходи) в (?:сеть|интернет)|в (?:сеть|интернет) не (?:ходи|лезь)|не в (?:интернете|сети)|только (?:по|из|с) (?:этому |этой |данному |присланному |этим |этого )?(?:текст[ау]|документ[ау]|странице|ссылк[еи]|пост[ау]|видео|файл[ау]|материал[ау]|скрин\p{L}*|сообщени[яю])|\b(?:no web|without searching)\b)/u.test(text)) return 'forbidden';
+  const offline = /(?<!\p{L})без (?:интернета|поиска|гугла)/u.test(text);
+  const action = /(?<!\p{L})(?:(?:по|за|на|про)?гугл(?:и(?:те|ть|шь|м)?|ь|ани|ануть)|поищ(?:и(?:те)?|ешь|ем)|поискать|найди(?:те)?|найдёшь|отыщи|ищи(?:те)?|(?:по)?смотр(?:и(?:те)?|еть|ишь)|глян(?:ь|ьте|уть|ешь)|(?:пере)?провер(?:ь(?:те)?|ить|ишь|яй(?:те)?)|свер(?:ь(?:те)?|ить)|заглян(?:и|уть)|сходи|зайди|почитай|подбери|посоветуй|порекомендуй|покажи|пришли|дай|сравни|search|find|recommend|look up)(?!\p{L})/gu;
+  let requested = false;
+  for (const match of text.matchAll(action)) {
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + match[0].length);
+    const google = match[0].includes('гугл');
+    const external = web.test(text) || domains.length > 0;
+    const negated = /(?<!\p{L})(?:не(?:\s+(?:надо|нужно|стоит|вздумай|просил|хочу|ничего)){0,2}|запрещаю|do not|don't)\s*$/u.test(before);
+    const polite = /(?:ишь|ешь|ёшь)$/u.test(match[0]) || /^\s+ли(?!\p{L})/u.test(after);
+    if ((google || external || /^(?:по)?ищ/u.test(match[0])) && ((negated && !polite)
+      || /^\s+не (?:надо|нужно|стоит)/u.test(after))) return 'forbidden';
+    if (/(?<!\p{L})(?:как|умеешь|учись|слово|фраз[ау]|переведи|научись|зачем|я|сказал[аи]?|написал[аи]?|просил[аи]?|google)\s+$/u.test(before)) continue;
+    if (!google && local.test(after) && !/^\s+(?:в (?:интернет|сети)|по интернету|на сайте)/u.test(after)) continue;
+    if (!google && !external && (!/^поищ/u.test(match[0]) || /(?:абзац|строчк|фрагмент|опечатк)/u.test(after))) continue;
+    requested = true;
+  }
+  // An offline property of the object ("maps that work offline") isn't a ban.
+  if (requested) return 'requested';
+  if (offline) return 'forbidden';
+  if (siteQuery || (domains.length && !local.test(text) &&
+    /^(?:(?:сыч|сов[аы]|sych)[, ]+)?(?:ну )?(?:а )?(?:на|в) [^ ]+[?!. ]*$|(?:что|как|где|когда|кто|каки[ех])[^.!?]{0,65}(?:пишут|говорят|советуют|обсуждают|ответили|нашли|думают|отзывы)|(?:есть ли|что там|а что) на /u.test(text))) return 'requested';
+  return 'auto';
+}
+
+// A stale built-in answer to these questions cannot resolve a present version,
+// feature change or live price. Local transformations still take precedence.
+function changingFact(message) {
+  const text = requestText(message);
+  if (/(?:переведи|пошути|придумай|перефразируй|объясни фразу|сформулируй|исправь текст|посчитай|в (?:этом |моём )?(?:тексте|файле|таблице|чате)|на (?:фото|скрине))/u.test(text)) return false;
+  const change = /(?:выпилил[аи]?|убрал[аи]?|удалил[аи]?|вернул[аи]?|отключил[аи]?|переименовал[аи]?|перестал[аи]? поддерживать|ещ[её] (?:работает|доступн|поддержива)|уже (?:работает|доступн|поддержива))/.test(text);
+  const product = /(?:функци|команд[ауые]|параметр|модел[ьи]|версии|версия|поддержк|тариф|подписк|обновлени|релиз|клиент|приложени|редактор|[a-z]{2,}|--[\w-]+)/.test(text);
+  return (change && product && /(?:\?| же(?!\p{L})|разве|правда|[а-яё] ли )/u.test(text))
+    || /(?:сколько (?:сейчас |теперь |сегодня )стоит|какая (?:сейчас |сегодня )цена|(?:свежая|актуальная|последняя) версия |(?:вышла|вышел) ли (?:уже )?(?:новая версия|релиз))/u.test(text);
+}
+
+// Public queries must be topics, never transcripts, account details or a
+// serialized prompt. Shared by planning, conditional repair and follow-ups.
+function usableQuery(query, context = {}) {
+  if (typeof query !== 'string' || !query.trim() || query.length > 500 || /[\u0000-\u001f]/u.test(query)) return false;
+  const normalized = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+  const q = normalized(query);
+  if (/(?:код|пароль|пин|otp|pin|passcode)\D{0,16}\d{4,8}(?!\d)/iu.test(q)) return false;
+  if (q === normalized(context.request) || /(?:^|\s)(?:user|assistant|system):|"(?:request|history|reply)"\s*:|участник[а-я]*\s*#?\s*\d+/iu.test(q)) return false;
+  // A public post ID is not a phone number. Only exempt the complete,
+  // parameter-free permalink, not arbitrary numbers elsewhere in a query.
+  const numbers = q.replace(/(?:^|\s)https:\/\/(?:www\.)?(?:x|twitter)\.com\/\w+\/status\/\d{1,22}(?=\s|$)/gu, ' ');
+  if (/(?:\d[\s()+-]*){10,}/u.test(numbers)) return false;
+  if (/@[\w.-]+|(?:api[_ -]?key|token|password|пароль)\s*[:=]|https?:\/\/\S+\?|(?:^|\s)(?:sk-[\w-]{15,}|bearer\s+\S+)|(?:t\.me|telegram\.me)\/(?:\+|joinchat|c\/\d+)|(?:паспорт|снилс|инн)\D{0,10}\d/iu.test(q)) return false;
+  if (/^(?:(?:сыч|sych)[, ]+)?(?:(?:за|по|про)?гугли|поищи|посмотри|найди)(?: в интернете)?[.?! ]*$/u.test(q)) return false;
+  return ![context.reply, context.history, context.material].some(value => String(value || '').split('\n').some(line => {
+    const source = normalized(line.replace(/^(?:(?:user|assistant|сыч)|[^\n]{1,80}\[участник \d+\])(?: \[[^\]\n]*\])*:\s*/iu, ''));
+    return source.length >= 32 && q.includes(source);
+  }));
+}
+
+// Last resort for an explicit, self-contained command when the classic planner
+// fails. Extract only the public subject after the verb. Never append other turns.
+function commandTopic(request) {
+  const text = String(request || '').trim();
+  if (text.length > 240 || /[\n"'«»“”\x60@:=<>]|достоверност|подготовь|отч[её]т|сопоставь|проверь правдивость/iu.test(text)) return null;
+  const command = /^(?:(?:сыч|сова|sych)[, !]+)?(?:(?:а |ты |не |сам |ну |пожалуйста,? )*)(?:(?:по|за|на|про)?гугл(?:и(?:те|ть|шь)?|ь|ани)|поищ(?:и(?:те)?|ешь)|найди(?:те)?|ищи|посмотри|глянь|проверь|сверь|сходи|пришли|покажи|find|search|look up)\s+/iu;
+  if (!command.test(text)) return null;
+  const topic = text.replace(command, '')
+    .replace(/^(?:(?:в (?:интернет[еа]?|сети|гугле)|по интернету|на сайте|the web for|пожалуйста|мне|и узнай|узнай|ссылк[уи] на|фотографи[юи]|фото)[, ]+)+/iu, '')
+    .replace(/(?:^|\s+)(?:на|в|on) (?:github|редд?ит[еа]?|reddit|гит(?:хаб)?[еа]?)(?!\p{L})/giu, ' ')
+    .replace(/[?!., ]+$/u, '').trim();
+  if (topic.length < 3 || topic === text || !/^[\p{L}\d +.,%/()#-]+$/u.test(topic)) return null;
+  if (/(?<!\p{L})(?:моя?|мой|мне|мо[еёий]|меня|наш\p{L}*|его|ему|е[её]|это\p{L}*|тот|такое|там|тут|личн\p{L}*|чат\p{L}*|пост[ау]?|переписк\p{L}*|правдивость|ссылк\p{L}*|паспорт\p{L}*|ключ\p{L}*|номер\p{L}*|адрес\p{L}*|телефон\p{L}*|парол\p{L}*|token|password|код|данные|в интернете|в сети)(?!\p{L})/iu.test(topic)) return null;
+  return usableQuery(topic, { request }) ? topic : null;
+}
+
+function searchRequestIntent(userMessage) {
+  const text = requestText(userMessage);
+  const empty = { explicitSearch: false, output: null, requiredDomains: [], requiredTimeRange: null };
+  const directive = webDirective(text);
+  if (directive === 'forbidden') return empty;
+  const { domains, siteQuery } = namedLocations(text);
+  const explicitLocation = directive === 'requested';
   const local = /(?:в|из|по)\s+(?:(?:этом|этой|этих|моем|моём|моей|приложенном|прикрепленном|локальной|локальном)\s+)?(?:коде|тексте|сообщении|документе|файле|папке|каталоге|диалоге|таблице|переписке)|на\s+(?:(?:моём|моем)\s+)?(?:диске|компьютере)/.test(text);
   if (local && /найди|найти|поищи|отыщи|ищи|find|search/.test(text) && !explicitLocation && !siteQuery) return empty;
 
@@ -100,7 +168,8 @@ function searchRequestIntent(userMessage) {
     ['year', /за\s+(?:(?:последний|прошедший|этот)\s+)?год|(?:последние|последних)\s+365\s+дней|\bpast\s+(?:year|365\s+days)\b/],
   ].filter(([, pattern]) => pattern.test(text));
   const requiredTimeRange = windows.length === 1 ? windows[0][0] : null;
-  if (!explicitLocation && !siteQuery && !isVerificationRequest(text)) {
+  const check = isVerificationRequest(text) && !/(?:ты уверен,? (?:что|будто) ты |переведи|шутк|анекдот|перефразируй|исправь (?:текст|фразу)|[а-яё]+ (?:сказал|написал|просил) |(?:учусь|как) гуглить)/u.test(text);
+  if (!explicitLocation && !siteQuery && !check && !changingFact(text)) {
     return { ...empty, requiredDomains: domains, requiredTimeRange };
   }
   return { explicitSearch: true, output: wantsSources && !wantsAnswer ? 'sources' : 'answer',
@@ -110,7 +179,8 @@ function searchRequestIntent(userMessage) {
 function shouldSkipSearchForPrimarySource(message, hasPrimarySource) {
   if (!hasPrimarySource) return false;
 
-  const text = String(message || '').toLowerCase();
+  const text = requestText(message);
+  if (webDirective(text) === 'forbidden') return true;
   const explicitlyNeedsExternalData = searchRequestIntent(text).explicitSearch || [
     /(?:поищи|найди|проверь|сверь|дополни).{0,50}(?:в интернете|в сети|поиск|актуальн|сегодня|сейчас|новост|рынк)/,
     /(?:сравни|сопоставь).{0,50}(?:рынок|актуальн|интернет|сеть|сегодня|сейчас|новост)/,
@@ -124,8 +194,8 @@ function shouldSkipSearchForPrimarySource(message, hasPrimarySource) {
 // The current request is authoritative; quoted posts/history are never scanned.
 function sourceReadIntent(message, hasLinks) {
   if (!hasLinks) return false;
+  if (sourceReadForbidden(message)) return false;
   const text = String(message || '').slice(0, 8000);
-  if (/(?:^|[^\p{L}])не\s+(?:(?:надо|нужно|стоит)\s+)?(?:открыва\p{L}*|открыть|чита\p{L}*|читать|переходи\p{L}*)/iu.test(text)) return false;
   if (/прочит|почита|изуч|откро|откры|перескаж|резюм|суммари|глянь|посмотри|разбер|проанализир|сопостав|сравн|\b(?:read|summari[sz]e|open|review|compare)\b/iu.test(text)) return true;
   if (/провер|подтверди|\b(?:verify|check)\b/iu.test(text) && isVerificationRequest(text)) return true;
   if (!/https?:\/\//i.test(text)) return false;
@@ -135,6 +205,10 @@ function sourceReadIntent(message, hasLinks) {
 module.exports = {
   isHighStakes,
   webDirective,
+  sourceReadForbidden,
+  changingFact,
+  usableQuery,
+  commandTopic,
   sourceReadIntent,
   shouldSkipSearchForPrimarySource,
   isVerificationRequest,

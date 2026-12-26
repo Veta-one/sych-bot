@@ -9,27 +9,25 @@ const { exec } = require('child_process');
 const { sendRich, escapeHtml, normalizeMd, formatVoiceMessage, quoteFallback } = require('../utils/rich');
 const { isForgetMeRequest } = require('../utils/privacy');
 const { shouldHandleProfileQuery } = require('../utils/profile-query');
-const { resolveAddressedCommand } = require('../utils/commands');
+const { resolveAddressedCommand, matchingUsername, specialRequest } = require('../utils/commands');
 const { PendingReminders, reminderConfirmation } = require('../utils/reminders');
 const pendingReminders = new PendingReminders();
-const { ConversationFollowups } = require('../utils/conversation-followups');
-const conversationFollowups = new ConversationFollowups();
+const { ConversationFollowups, threadOf, forwarded, attachments } = require('../utils/conversation-followups');
+const conversationFollowups = new ConversationFollowups(config);
+const history = conversationFollowups.history;
 const { shouldAutoTldr, validTldr, AutoTldrJobs } = require('../utils/auto-tldr');
 const autoTldrJobs = new AutoTldrJobs();
-const {
-  buildOfficePromptContext,
-  extractOfficeText,
-  isOfficeDocument,
-  buildTextPromptContext,
-  extractTextDocument,
-  isTextDocument,
-} = require('../services/documents');
-async function downloadVoice(bot, fileId) {
+async function downloadVoice(bot, fileId, current) {
   for (let attempt = 0; ; attempt++) {
     try {
+      if (!current()) return null;
       const link = await bot.getFileLink(fileId);
-      const response = await axios.get(link, { responseType: 'arraybuffer', timeout: 20000 });
-      return Buffer.from(response.data);
+      if (!current()) return null;
+      const limit = 20 * 1024 * 1024;
+      const response = await axios.get(link, { responseType:'arraybuffer', timeout:20000, maxContentLength:limit, maxRedirects:0 });
+      const buffer = Buffer.from(response.data);
+      if (!buffer.length || buffer.length > limit) throw Error('AUDIO_SIZE');
+      return buffer;
     } catch (error) {
       const status = Number(error.response?.status || error.response?.statusCode);
       const temporary = status ? status >= 500 : error.name === 'AggregateError'
@@ -40,7 +38,6 @@ async function downloadVoice(bot, fileId) {
   }
 }
 
-const chatHistory = {};
 const analysisBuffers = {};
 const chatAnalysisBuffers = {}; // Буфер для анализа профиля чата
 const activeProfileDrains = new Set();
@@ -61,9 +58,9 @@ const CHAT_BUFFER_SIZE = 50; // Анализируем чат каждые 50 с
 const recentActiveUsers = []; 
 const handleEphemeral = createEphemeralHandler({
     config, storage, ai, sendRich,
-    getPublicHistory: chatId => chatHistory[chatId] || [],
+    getPublicHistory: (_chatId, msg) => history.context(history.room(msg), { msg }),
     publishMessage: (bot, msg, answer, target) => createPublication(bot, msg, target).send(answer),
-    onPublicMessage: (chatId, text) => addToHistory(chatId, 'Сыч', text, config.botId),
+    onPublicMessage: (_chatId, text, msg) => history.add(history.room(msg), { sender:{id:config.botId}, text }),
     download: async url => axios.get(url, { responseType: 'arraybuffer', timeout: 15000, maxContentLength: 20 * 1024 * 1024 }),
 });
 
@@ -121,19 +118,43 @@ function getSychErrorReply(errText) {
     return phrases[Math.floor(Math.random() * phrases.length)];
 }
 
-function addToHistory(chatId, sender, text, userId = null, relatedUserId = null) {
-  if (!chatHistory[chatId]) chatHistory[chatId] = [];
-  const entry = {
-    role: sender,
-    text: text,
-    userId: userId === null ? null : String(userId),
-    relatedUserId: relatedUserId === null ? null : String(relatedUserId),
-  };
-  chatHistory[chatId].push(entry);
-  if (chatHistory[chatId].length > config.contextSize) {
-    chatHistory[chatId].shift();
+// A name in a quotation or a story about a bird is not a request to interrupt.
+function addressedByName(text) {
+  const clean = text.trim().toLowerCase();
+  const match = config.triggerRegex.exec(clean);
+  if (!match) return false;
+  const before = clean.slice(0, match.index);
+  return !before || /[!?.,:]\s*$/.test(before)
+    || /^(?:(?:а|ну|эй|слушай|слыш|слушай-ка|привет|приветик|здорово|хай|йо|йоу|давай|блин|ч[её]т[о]?|что-то|скажи|помоги|подскажи|дорогой|уважаемый)[\s,!:]+)+$/iu.test(before);
+}
+
+// Telegram marks a forward, code or a quote independently of its plain text.
+// The copied words are not the sender's command, especially for deletion.
+function copiedOpening(msg, text) {
+  if (forwarded(msg) || /^\s*[«“„"'\x60>]/u.test(text)) return true;
+  const first = text.search(/\S/u);
+  const entities = msg.text ? msg.entities : msg.caption_entities;
+  return Boolean(entities?.some(entity =>
+    ['blockquote','expandable_blockquote','pre','code'].includes(entity?.type)
+      && entity.offset <= first && entity.offset + entity.length > first));
+}
+
+function ownerQuestion(text) {
+  const plain = String(text || '').trim();
+  return plain.length <= 160 && /^(?:уточни[,: ]+|подскажи[,: ]+|(?:а )?(?:в каком|како[йемя]|где именно|на когда|о ч[её]м именно|какие именно|во сколько|куда именно|откуда|пришли|покажи))[^.!?\n]*\?$/iu.test(plain);
+}
+
+// No content, names, chat identifiers, filenames or provider error objects.
+const deliveryRoutes = new Set(['reply','clarify','read','search','verify','links','lookup','fallback','unavailable']);
+function reportDelivery(started, route, usage) {
+  let summary = '[DELIVERY] route=' + (deliveryRoutes.has(route) ? route : 'reply') + ' durationMs=' + (Date.now() - started);
+  if (Number.isSafeInteger(usage?.attempts) && usage.attempts > 0) {
+    summary += ' modelAttempts=' + usage.attempts;
+    if (Number.isSafeInteger(usage.priced)) summary += ' pricedAttempts=' + usage.priced;
+    if (usage.priced > 0 && Number.isFinite(usage.cost)) summary += ' reportedModelCost=' + usage.cost.toFixed(8);
+    if (Number.isSafeInteger(usage.tokens)) summary += ' reportedTokens=' + usage.tokens;
   }
-  return entry; // возвращаем запись, чтобы её можно было дообогатить (напр. описанием картинки)
+  console.log(summary);
 }
 
 function forgetUserFromRuntime(userId) {
@@ -143,12 +164,6 @@ function forgetUserFromRuntime(userId) {
   conversationFollowups.forgetUser(userId);
   autoTldrJobs.forgetUser(userId);
   const targetId = String(userId);
-
-  for (const chatId of Object.keys(chatHistory)) {
-    chatHistory[chatId] = chatHistory[chatId].filter(entry =>
-      String(entry.userId) !== targetId && String(entry.relatedUserId) !== targetId
-    );
-  }
 
   for (const chatId of Object.keys(analysisBuffers)) {
     analysisBuffers[chatId] = analysisBuffers[chatId]
@@ -323,19 +338,14 @@ async function processChatBuffer(chatId) {
 }
 
 // Инициализация профиля чата (для новых чатов или при пустом профиле)
-async function initChatProfile(bot, chatId) {
+async function initChatProfile(chatId, room) {
     if (activeChatDrains.has(chatId)) return;
     activeChatDrains.add(chatId);
     try {
-        // Пытаемся получить последние 50 сообщений из истории
-        // (используем chatHistory если есть, или начинаем с нуля)
-        const history = chatHistory[chatId] || [];
-
-        if (history.length >= 10) {
-            // Если есть хотя бы 10 сообщений — анализируем
-            const sources = history.slice(-50);
+        if (room.entries.length >= 10) {
+            const sources = room.entries.slice(-50);
             const chatRevision = chatMemoryRevision(chatId);
-            const authors = [...new Set(sources.flatMap(entry => [entry.userId, entry.relatedUserId])
+            const authors = [...new Set(sources.flatMap(entry => [entry.userId, entry.relatedUserId, ...entry.sourceUserIds])
                 .filter(userId => userId !== null && userId !== undefined))];
             const isCurrent = bufferRevisionGuard(chatId, authors.map(userId => ({ userId })));
             if (!authors.every(isCurrent)) return;
@@ -348,7 +358,7 @@ async function initChatProfile(bot, chatId) {
                 console.log('[CHAT PROFILE INIT] UPDATED');
             }
         } else {
-            console.log(`[CHAT PROFILE INIT] Недостаточно сообщений для анализа чата ${chatId}, ждём накопления`);
+            console.log('[CHAT PROFILE INIT] TOO_FEW_MESSAGES');
         }
     } catch (_) {
         console.warn('[CHAT PROFILE INIT] UNAVAILABLE');
@@ -359,6 +369,7 @@ async function initChatProfile(bot, chatId) {
 }
 
 async function processMessage(bot, msg, { directChat = false } = {}) {
+    const started = Date.now();
     if (config.voiceTranscriptionProvider === 'off' && (msg.voice || msg.audio)) return;
     if (isEphemeralMessage(msg)) {
         await handleEphemeral(bot, msg);
@@ -368,29 +379,36 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     // public media, replyText, source bindings, observers or delivery.
     if (msg.reply_to_message?.ephemeral_message_id !== undefined) return;
     const chatId = msg.chat.id;
-    const historyKey = directChat ? 'direct:' + chatId : chatId;
     const userId = msg.from?.id;
     if (!userId) return;
     const userMemoryRevision = memoryRevision(userId);
     const userChatMemoryRevision = chatMemoryRevision(chatId);
+    // Revisions are captured before any await, including voice/file decoding.
+    const threadId = threadOf(msg);
+    // Telegram reply fields are not an invitation to mix different topics or connections.
+    const parent = msg.reply_to_message;
+    if (parent && ((parent.chat?.id != null && String(parent.chat.id) !== String(chatId))
+      || (parent.message_thread_id != null && threadId != null && parent.message_thread_id !== threadId)
+      || (parent.business_connection_id != null && parent.business_connection_id !== msg.business_connection_id))) {
+      msg = { ...msg, reply_to_message: undefined, quote: undefined };
+    }
+    const profileScope = JSON.stringify([threadId || null, msg.business_connection_id || null]);
     const repliedAuthorId = msg.reply_to_message?.from?.id;
     const repliedAuthorRevision = repliedAuthorId ? memoryRevision(repliedAuthorId) : null;
-    // Revisions are captured before any await, including voice/file decoding.
-    let threadId = msg.is_topic_message ? msg.message_thread_id : (msg.message_thread_id || msg.reply_to_message?.message_thread_id);
-    if (typeof threadId !== 'number') threadId = null;
-    const profileScope = JSON.stringify([threadId || null, msg.business_connection_id || null]);
     if (directChat && (!msg.text || msg.voice || msg.audio || msg.photo || msg.video || msg.document || msg.sticker)) {
         await bot.sendMessage(chatId, 'В пилоте личного чата я отвечаю на текстовые сообщения.');
         return false;
     }
 
     let text = msg.text || msg.caption || "";
+    const copied = copiedOpening(msg,text);
     let addressedCommand = null;
     if (text.trimStart().startsWith('/')) {
+        if (copied) return;
         try {
             addressedCommand = await resolveAddressedCommand(bot, text);
         } catch (error) {
-            console.error(`[COMMAND] Не удалось определить адресата команды: ${error.message}`);
+            console.error('[COMMAND] RECIPIENT_UNAVAILABLE');
             return;
         }
         // Ignore unaddressed/foreign commands before media, memory, or AI work,
@@ -398,6 +416,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         if (!addressedCommand) return;
     }
     const command = addressedCommand?.name || '';
+    const wantsDeletion = () => !copied && !msg.sender_chat && !/[«»“”„"\x60]/u.test(text)
+      && (command === '/forget_me' || isForgetMeRequest(text,config.triggerRegex));
     if (command === '/ask' || command === '/say') return;
     const commandSuffix = addressedCommand ? `@${addressedCommand.username}` : '';
     if (profileDeletionPending(userId) || memoryRevision(userId) !== userMemoryRevision
@@ -411,26 +431,39 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     }
     if (storage.isChatMuted?.(chatId)) {
         // Data deletion remains available while the public chat is silent.
-        if (command === '/forget_me' || isForgetMeRequest(text, config.triggerRegex)) {
+        if (wantsDeletion()) {
             await forgetPersistentUser(userId, msg.from.username || '');
         }
         return;
     }
     
-    const isSilenced = () => storage.isTopicMuted(chatId, threadId)
+    const isSilenced = () => storage.isChatMuted?.(chatId) || storage.isTopicMuted(chatId, threadId)
         || (userId !== config.adminId && storage.isBanned(userId, chatId));
     
     let cleanText = text.toLowerCase();
     const replyUserId = msg.reply_to_message?.from?.id;
     const isReplyToBot = replyUserId && String(replyUserId) === String(config.botId);
+    let mention = false;
+    const namedBot = text.match(/^\s*@([a-z0-9_]{5,32})(?=[\s,!:?.]|$)/iu);
+    if (namedBot && !command && !directChat && !copied && !storage.isTopicMuted(chatId,threadId)) {
+      try { mention = Boolean(await matchingUsername(bot, namedBot[1])); }
+      catch { console.warn('[MENTION] IDENTITY_UNAVAILABLE'); }
+    }
+    const revisionsChanged = () => profileDeletionPending(userId)
+      || memoryRevision(userId) !== userMemoryRevision || chatMemoryRevision(chatId) !== userChatMemoryRevision
+      || (repliedAuthorId && (profileDeletionPending(repliedAuthorId) || memoryRevision(repliedAuthorId) !== repliedAuthorRevision));
+    if (revisionsChanged()) return;
+    const ownerChat = !directChat && msg.chat.type === 'private' && userId === config.adminId && !isBusinessMessage;
     const ownQuestionFollowup = conversationFollowups.get(msg, threadId);
-    const sourceFollowup = ownQuestionFollowup || (isReplyToBot ? conversationFollowups.getSource(msg, threadId) : null)
+    let hasTriggerWord = mention || (!copied && !command && addressedByName(cleanText));
+    const clarifying = !directChat && !isBusinessMessage && !storage.isTopicMuted(chatId,threadId)
+      ? conversationFollowups.takeClarification(msg,threadId,hasTriggerWord || Boolean(command)) : null;
+    const sourceFollowup = ownQuestionFollowup || clarifying || (isReplyToBot ? conversationFollowups.getSource(msg, threadId) : null)
         || conversationFollowups.getRecentSource(msg, threadId);
-    let hasTriggerWord = config.triggerRegex.test(cleanText);
-    let isDirectlyCalled = directChat || hasTriggerWord || isReplyToBot || Boolean(ownQuestionFollowup);
+    let isDirectlyCalled = Boolean(directChat || hasTriggerWord || isReplyToBot || ownQuestionFollowup || clarifying);
     const followupToken = conversationFollowups.begin(msg, threadId, { botId: config.botId, inherited: sourceFollowup });
-    const isStaleProfileReply = () => profileDeletionPending(userId)
-        || memoryRevision(userId) !== userMemoryRevision || chatMemoryRevision(chatId) !== userChatMemoryRevision || Boolean(followupToken?.cancelled);
+    const isStaleProfileReply = () => revisionsChanged() || Boolean(followupToken?.cancelled);
+    const currentTurn = () => !isSilenced() && !isStaleProfileReply();
 
     // === ЕДИНЫЙ КОНТРОЛЛЕР СТАТУСА "ПЕЧАТАЕТ" ===
     let typingTimer = null;
@@ -467,7 +500,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         // Длинный прямой анализ видео может занять до минуты с небольшим.
         // Если через 90 секунд мы всё ещё печатаем — вырубаем принудительно.
         safetyTimeout = setTimeout(() => {
-            console.log(`[TYPING SAFETY] Принудительная остановка тайпинга в ${chatId}`);
+            console.log('[TYPING SAFETY] STOPPED');
             stopTyping();
         }, 90000);
     };
@@ -525,7 +558,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         let contentReport = text ? `<blockquote>${escapeHtml(text)}</blockquote>` : "<p>📎 [Прислал файл или стикер]</p>";
 
         // Шлем тебе
-        sendRich(bot, config.adminId, { html: `<p>📩 <b>ЛС от ${senderInfo}</b></p>${contentReport}` }).catch(e => console.error("Ошибка пересылки ЛС:", e.message));
+        sendRich(bot, config.adminId, { html: `<p>📩 <b>ЛС от ${senderInfo}</b></p>${contentReport}` }).catch(() => console.error('[DM] DELIVERY_FAILED'));
 
         // 2. Если это не команда /start — отшиваем вежливо, но с инфой
         if (command !== '/start') {
@@ -556,6 +589,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   }
 
    // === ОБРАБОТКА ГОЛОСОВЫХ (Voice to Text) ===
+   let voiceText = '';
    if (msg.voice || msg.audio) {
     if (storage.isTopicMuted(chatId, threadId)) return;
     startTyping();
@@ -564,7 +598,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         const media = msg.voice || msg.audio;
         const fileId = media.file_id;
         const mimeType = msg.voice ? 'audio/ogg' : (media.mime_type || 'audio/mpeg');
-        const buffer = await downloadVoice(bot, fileId);
+        const buffer = await downloadVoice(bot, fileId, currentTurn);
         if (isSilenced() || isStaleProfileReply()) return;
         stage = 'transcription';
         const userName = msg.from.first_name || "Анон";
@@ -572,21 +606,22 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         const transcription = await ai.transcribeAudio(buffer, userName, mimeType);
         if (isSilenced() || isStaleProfileReply()) return;
         
-        if (transcription) {
+        if (transcription?.text?.trim()) {
+            voiceText = transcription.text;
             text = [text.trim(), transcription.text].filter(Boolean).join('\n');
             msg.text = text;
             cleanText = text.toLowerCase();
-            hasTriggerWord = config.triggerRegex.test(cleanText);
-            isDirectlyCalled = directChat || hasTriggerWord || isReplyToBot || Boolean(ownQuestionFollowup);
+            hasTriggerWord = mention || (!copied && addressedByName(cleanText));
+            isDirectlyCalled = Boolean(directChat || hasTriggerWord || isReplyToBot || ownQuestionFollowup || clarifying);
             // The mute may have changed while speech recognition was running.
             if (isSilenced()) return;
             if (!isDirectlyCalled) {
                 // A forwarded voice or uploaded audio need not belong to its sender.
-                const speaker = msg.voice && !msg.forward_origin && !msg.forward_from && !msg.forward_sender_name
+                const speaker = msg.voice && !forwarded(msg)
                     ? userName : '';
                 stage = 'summary';
                 transcription.summary = await ai.summarizeVoiceTranscript(transcription.text, speaker);
-                if (isSilenced()) return;
+                if (!currentTurn()) return;
                 stage = 'delivery';
                 const voiceMessage = formatVoiceMessage(transcription);
                 await sendRich(bot, chatId, voiceMessage, replyOpts(msg, threadId));
@@ -598,10 +633,12 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         }
     } catch (e) {
         // Telegram download errors can include the token-bearing URL.
-        const code = /^[A-Z_]{2,30}$/.test(e.code) ? e.code : Number(e.response?.status || e.response?.statusCode) || 'unknown';
-        console.error(`[VOICE FAIL] stage=${stage} code=${code}`);
-        if (stage === 'download' && !isSilenced() && !isStaleProfileReply()) {
-            await sendRich(bot, chatId, { markdown: 'Не удалось скачать аудио из Telegram. Попробуй отправить ещё раз.' }, replyOpts(msg, threadId));
+        console.error('[VOICE FAIL] stage=' + stage);
+        if (stage !== 'delivery' && !isSilenced() && !isStaleProfileReply()) {
+            const markdown = stage === 'download'
+                ? 'Не удалось скачать аудио из Telegram. Попробуй отправить ещё раз.'
+                : 'Не удалось расшифровать голосовое. Попробуй ещё раз или напиши текстом.';
+            await sendRich(bot, chatId, { markdown }, replyOpts(msg, threadId));
         }
         return;
     } finally {
@@ -611,11 +648,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
   
     conversationFollowups.update(followupToken, msg, text);
-    if (!text && !msg.photo && !msg.sticker && !msg.voice && !msg.audio
-      && !(directChat && (msg.document || msg.video))) {
-      if (directChat) await bot.sendMessage(chatId, 'Могу ответить на текст, голосовое, фото или файл.');
-      return;
-  }
+    if (!text && !msg.photo && !msg.sticker && !msg.voice && !msg.audio && !msg.document && !msg.video) return;
 
   if (msg.chat.type === 'private' && !isBusinessMessage) {
     if (userId !== config.adminId && !directChat) return;
@@ -623,10 +656,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     storage.trackUser(chatId, msg.from);
   }
 
-  const forgetMeRequested = command === '/forget_me'
-    || isForgetMeRequest(text, config.triggerRegex);
-
-  if (forgetMeRequested) {
+  if (wantsDeletion()) {
       const result = await forgetPersistentUser(userId, msg.from.username || '');
       stopTyping();
 
@@ -654,7 +684,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   const senderUsername = msg.from.username ? `@${msg.from.username}` : "";
   const displayName = senderUsername ? `${senderName} (${senderUsername})` : senderName;
 
-  if (!directChat && !text.trimStart().startsWith('/') && !msg.from.is_bot && !msg.sender_chat && !isSilenced()) {
+   if (!directChat && text.trim() && !text.trimStart().startsWith('/') && !msg.from.is_bot && !msg.sender_chat && !isSilenced()) {
       // Пишем в буфер для анализа профилей юзеров
       const replyText = msg.reply_to_message?.text || msg.reply_to_message?.caption;
       const replyTo = repliedAuthorId && replyText && !profileDeletionPending(repliedAuthorId)
@@ -665,7 +695,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         messageId: msg.message_id, date: msg.date,
         scope: profileScope, threadId, replyTo,
         reputationEligible: ['group', 'supergroup'].includes(msg.chat.type),
-        isForwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name) });
+        isForwarded: forwarded(msg) });
       scheduleProfileFlush(chatId, bot);
 
       // Пишем в буфер для анализа профиля чата
@@ -679,8 +709,6 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   if (chatAnalysisBuffers[chatId] && chatAnalysisBuffers[chatId].length >= CHAT_BUFFER_SIZE) {
       processChatBuffer(chatId);
   }
-
-  const isMuted = storage.isTopicMuted(chatId, threadId);
 
   // === КОМАНДЫ ===
   if (command === '/version') {
@@ -758,7 +786,6 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   }
   if (command === '/reset') {
     chatMemoryRevisions.set(String(chatId), chatMemoryRevision(chatId) + 1);
-    chatHistory[historyKey] = [];
     analysisBuffers[chatId] = [];
     clearProfileFlush(chatId);
     chatAnalysisBuffers[chatId] = [];
@@ -789,7 +816,13 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   }
 
   if (isStaleProfileReply()) return;
-  const currentMsgEntry = addToHistory(historyKey, senderName, text, userId);
+  const room = history.room(msg,directChat);
+  const currentMsgEntry = history.add(room, {
+    sender:msg.from, text, messageId:msg.message_id, date:msg.date, isForwarded:forwarded(msg),
+  });
+  if (voiceText) currentMsgEntry.transcript = voiceText;
+  const file = directChat ? null : attachments.fileOf(msg);
+  if (file && !isDirectlyCalled && currentTurn()) conversationFollowups.rememberFile(msg,threadId,file);
 
   // === СТАТИСТИКА ===
   if (!directChat && (cleanText === 'сыч стата' || cleanText === 'сыч статистика')) {
@@ -799,7 +832,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
   // === НАПОМИНАЛКИ ===
   const pendingReminder = isReplyToBot ? pendingReminders.get(msg, threadId) : null;
-  if (!directChat && isDirectlyCalled && (pendingReminder || /напомни|напоминай/.test(cleanText))) {
+  if (!directChat && !copied && isDirectlyCalled && (pendingReminder || /напомни|напоминай/.test(cleanText))) {
     // Consume before awaiting so concurrent replies cannot complete the same request twice.
     if (pendingReminder) pendingReminders.clear(msg, threadId);
     const request = pendingReminder ? {
@@ -814,19 +847,19 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     try {
       parsed = await ai.parseReminder(request.userText, request.contextText, { contextDate: request.contextDate });
     } catch (error) {
-      console.error(`[REMINDER PARSE ERROR] ${error.message}`);
+      console.error('[REMINDER] PARSE_FAILED');
       parsed = { kind: 'error' };
     } finally {
       stopTyping();
     }
-    if (isSilenced()) return;
+    if (!currentTurn()) return;
     if (parsed?.kind === 'schedule') {
       const username = msg.from.username ? `@${msg.from.username}` : msg.from.first_name;
       storage.addReminder(chatId, userId, username, parsed.targetTime, parsed.reminderText, {
         threadId, businessId: msg.business_connection_id || null, sourceMessageId: request.sourceMessageId,
       });
       pendingReminders.clear(msg, threadId);
-      console.log(`[REMINDER SET] ${parsed.targetTime} chat=${chatId} thread=${threadId}`);
+      console.log('[REMINDER] CREATED');
       return sendRich(bot, chatId, { markdown: reminderConfirmation(parsed) }, replyOpts(msg, threadId));
     }
     if (parsed?.kind === 'clarify') {
@@ -848,100 +881,60 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   }
 
 
-  // === ФИЧИ ===
-  if (!directChat && isDirectlyCalled) {
-      const selfProfileQuery = /(?:кто я|расскажи (?:про меня|обо мне)|что ты знаешь обо мне|мо[её] досье|мой профиль)\s*[?!.]*\s*$/i.test(text);
-      if (selfProfileQuery) {
-          if (profileDeletionPending(userId)) { stopTyping(); return; }
-          startTyping();
-          try {
-              const profile = { ...storage.getProfile(chatId, userId), userId };
-              const revision = memoryRevision(userId);
-              const description = await ai.generateProfileDescription(profile, senderName);
-              if (isSilenced() || profileDeletionPending(userId) || memoryRevision(userId) !== revision) return;
-              return await sendRich(bot, chatId, { markdown: normalizeMd(description) }, replyOpts(msg, threadId));
-          } finally { stopTyping(); }
-      }
-  }
-  if (!directChat && hasTriggerWord) {
-      // Команда "Сыч, этот чат про..." — используем оригинальный текст (не lowercase)
-      const chatTopicMatch = text.match(/(?:этот чат про|чат про|мы тут|здесь мы)\s+([\s\S]+)/i);
-      if (chatTopicMatch) {
-          const description = chatTopicMatch[1].trim();
-          if (description.length > 10) {
-              startTyping();
-              const currentProfile = storage.getChatProfile(chatId);
-              const updates = await ai.processManualChatDescription(description, currentProfile);
-              stopTyping();
-              if (isSilenced()) return;
-
-              if (updates && updates.topic) {
-                  storage.updateChatProfile(chatId, updates);
-                  const factsInfo = updates.facts ? `<br/>📝 Факты: ${escapeHtml(updates.facts.substring(0, 100))}${updates.facts.length > 100 ? '...' : ''}` : '';
-                  try { return await sendRich(bot, chatId, { html: `<p>Понял, запомнил.<br/>🎯 <b>Тема:</b> ${escapeHtml(updates.topic)}${factsInfo}</p>` }, replyOpts(msg, threadId)); } catch(e){}
-              } else {
-                  // Fallback если AI не ответил
-                  storage.setChatTopic(chatId, description.substring(0, 200));
-                  try { return await sendRich(bot, chatId, { html: `<p>Понял, запомнил. Тема: "${escapeHtml(description.substring(0, 100))}..."</p>` }, replyOpts(msg, threadId)); } catch(e){}
-              }
-          }
-      }
-
-      const aboutMatch = cleanText.match(/(?:расскажи про|кто так(?:ой|ая)|мнение о|поясни за)\s+(.+)/);
-      if (aboutMatch) {
-        const targetName = aboutMatch[1].replace(/\?+$/, '').trim();
-        const targetProfile = storage.findProfileByQuery(chatId, targetName);
-        if (targetProfile) {
-            if (profileDeletionPending(targetProfile.userId)) { stopTyping(); return; }
-            startTyping();
-            const isTgIdQuery = /^\d+$/.test(targetName);
-            const targetLabel = isTgIdQuery
-                ? (targetProfile.username
-                    ? `${targetProfile.username} (TGID ${targetProfile.userId})`
-                    : `TGID ${targetProfile.userId}`)
-                : targetName;
-            const revision = memoryRevision(targetProfile.userId);
-            const description = await ai.generateProfileDescription({ ...targetProfile }, targetLabel);
-            stopTyping();
-            if (isSilenced() || profileDeletionPending(targetProfile.userId) || memoryRevision(targetProfile.userId) !== revision) return;
-            try { return await sendRich(bot, chatId, { markdown: normalizeMd(description) }, replyOpts(msg, threadId)); } catch(e){}
-        }
-        if (shouldHandleProfileQuery(targetName, targetProfile)) {
-            stopTyping();
-            return sendRich(bot, chatId, {
-                markdown: `Не нашёл такого участника в памяти этого чата. Укажи @username или точный TGID.`
-            }, replyOpts(msg, threadId));
-        }
+  // Dedicated shortcuts are intentionally narrow. Keep ambiguous speech on the normal route.
+  const feature = !directChat && isDirectlyCalled && !copied && !msg.sender_chat
+    ? specialRequest(text,{mention}) : null;
+  if (feature?.kind === 'self' || (hasTriggerWord && feature?.kind === 'about')) {
+    const self = feature.kind === 'self';
+    const targetName = self ? senderName : feature.name;
+    const profile = self ? { ...storage.getProfile(chatId, userId), userId }
+      : storage.findProfileByQuery(chatId, targetName);
+    if (profile) {
+      if (profileDeletionPending(profile.userId)) return;
+      const revision = memoryRevision(profile.userId);
+      const valid = () => currentTurn() && !profileDeletionPending(profile.userId)
+        && memoryRevision(profile.userId) === revision;
+      const label = !self && /^\d+$/.test(targetName) ? profile.username || profile.name || 'Участник' : targetName;
+      const description = await ai.generateProfileDescription({ ...profile }, label);
+      if (!valid()) return;
+      return sendRich(bot, chatId, { markdown:normalizeMd(description) }, { ...replyOpts(msg,threadId), shouldSend:valid });
     }
-      
-      if (cleanText.match(/(монетк|кинь|брось|подбрось|подкинь)/)) {
-          try { await bot.sendChatAction(chatId, 'typing', getActionOptions(threadId)); } catch(e){}
-          const result = Math.random() > 0.5 ? "ОРЁЛ" : "РЕШКА";
-          const flavor = await ai.generateFlavorText("подбросить монетку", result);
-          if (isSilenced()) { stopTyping(); return; }
-          try { return await sendRich(bot, chatId, { markdown: flavor }, replyOpts(msg, threadId)); } catch(e){}
-      }
+    if (shouldHandleProfileQuery(targetName, profile)) {
+      return sendRich(bot, chatId, {
+        markdown:'Не нашёл такого участника в памяти этого чата. Укажи @username или точный TGID.'
+      }, replyOpts(msg, threadId));
+    }
+  }
 
-      const rangeMatch = cleanText.match(/(\d+)-(\d+)/);
-      if ((cleanText.includes("число") || cleanText.includes("рандом")) && rangeMatch) {
-          try { await bot.sendChatAction(chatId, 'typing', getActionOptions(threadId)); } catch(e){}
-          const min = parseInt(rangeMatch[1]);
-          const max = parseInt(rangeMatch[2]);
-          const rand = Math.floor(Math.random() * (max - min + 1)) + min;
-          const flavor = await ai.generateFlavorText(`выбрать число ${min}-${max}`, String(rand));
-          if (isSilenced()) { stopTyping(); return; }
-          try { return await sendRich(bot, chatId, { markdown: flavor }, replyOpts(msg, threadId)); } catch(e){}
-      }
-      
-      const isWhoGame = cleanText.match(/(?:кто|кого)\s+(?:из нас|тут|здесь|в чате|сегодня)/) || cleanText.match(/сыч\W+кто\??$/) || cleanText.trim() === "сыч кто";
-      if (isWhoGame) {
-          try { await bot.sendChatAction(chatId, 'typing', getActionOptions(threadId)); } catch(e){}
-          const randomUser = storage.getRandomUser(chatId);
-          if (!randomUser) return sendRich(bot, chatId, { markdown: "Никого не знаю пока." }, baseOpts(msg, threadId));
-          const flavor = await ai.generateFlavorText(`выбрать случайного человека из чата на вопрос "${text}"`, randomUser);
-          if (isSilenced()) { stopTyping(); return; }
-          try { return await sendRich(bot, chatId, { markdown: flavor }, replyOpts(msg, threadId)); } catch(e){}
-      }
+  if (hasTriggerWord && feature?.kind === 'topic') {
+    const description = feature.description;
+    const updates = await ai.processManualChatDescription(description, storage.getChatProfile(chatId));
+    if (!currentTurn()) return;
+    if (updates?.topic) storage.updateChatProfile(chatId, updates);
+    else storage.setChatTopic(chatId, description.slice(0,200));
+    const topic = escapeHtml(updates?.topic || description.slice(0,200));
+    const facts = updates?.facts ? '<br/>📝 Факты: ' + escapeHtml(updates.facts.slice(0,100))
+      + (updates.facts.length > 100 ? '...' : '') : '';
+    return sendRich(bot, chatId, { html:'<p>Понял, запомнил.<br/>🎯 <b>Тема:</b> ' + topic + facts + '</p>' },
+      { ...replyOpts(msg,threadId), shouldSend:currentTurn });
+  }
+
+  if (hasTriggerWord && ['coin','number','person'].includes(feature?.kind)) {
+    let action, result;
+    if (feature.kind === 'coin') {
+      action = 'подбросить монетку';
+      result = Array.from({length:feature.count}, () => Math.random() > 0.5 ? 'ОРЁЛ' : 'РЕШКА').join(', ');
+    } else if (feature.kind === 'number') {
+      action = 'выбрать число ' + feature.min + '-' + feature.max;
+      result = String(Math.floor(Math.random() * (feature.max - feature.min + 1)) + feature.min);
+    } else {
+      action = 'выбрать случайного человека из чата на вопрос "' + text + '"';
+      result = storage.getRandomUser(chatId);
+      if (!result) return sendRich(bot,chatId,{markdown:'Никого не знаю пока.'},baseOpts(msg,threadId));
+    }
+    const flavor = await ai.generateFlavorText(action, result);
+    if (!currentTurn()) return;
+    return sendRich(bot, chatId, { markdown:flavor || result }, { ...replyOpts(msg,threadId), shouldSend:currentTurn });
   }
 
   // === РЕШЕНИЕ ОБ ОТВЕТЕ ===
@@ -964,7 +957,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       }, { ...replyOpts(msg, threadId), strictDelivery: true, shouldSend: () => current(job) });
       if (sent?.ok === false || !Number.isSafeInteger(sent?.messageId) || sent.messageId <= 0) return false;
       if (current(job)) {
-        addToHistory(historyKey, 'Сыч', `TL;DR: ${summary}`, config.botId, userId);
+        history.add(room, {sender:{id:config.botId}, text:'TL;DR: '+summary, messageId:sent.messageId, relatedUserId:userId});
         conversationFollowups.confirm(followupToken, sent.messageId);
       }
       return true;
@@ -977,11 +970,11 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   if (!shouldAnswer && text.length > 10 && !isReplyToBot && Math.random() < 0.015) {
       
     // Берем контекст (последние 10 сообщений), чтобы реакция была в тему
-    const historyBlock = chatHistory[historyKey].slice(-15).map(m => `${m.role}: ${m.text}`).join('\n');
+    const historyBlock = history.context(room,{current:currentMsgEntry,msg}).slice(-15).map(m => m.role + ': ' + m.text).join('\n');
     
     // Передаем истории вместе с текущим текстом
     ai.determineReaction(historyBlock + `\nСообщение для реакции: ${text}`).then(async (emoji) => {
-        if (emoji && !isSilenced()) {
+        if (emoji && currentTurn()) {
             try { await bot.setMessageReaction(chatId, msg.message_id, { reaction: [{ type: 'emoji', emoji: emoji }] }); } catch (e) {}
         }
     });
@@ -991,143 +984,25 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
   if (shouldAnswer) {
     startTyping();
 
-    let imageBuffer = null;
-    let mimeType = "image/jpeg"; // По умолчанию для фото
-    let externalContext = "";
-
-    // === ОБРАБОТКА МЕДИА (ФОТО, ВИДЕО, ДОКИ, СТИКЕРЫ) ===
-    
-    // 1. СТИКЕР
-    if (msg.sticker) {
-        const stickerEmoji = msg.sticker.emoji || "";
-        if (stickerEmoji) text += ` [Отправлен стикер: ${stickerEmoji}]`;
-
-        if (!msg.sticker.is_animated && !msg.sticker.is_video) {
-            try {
-                const link = await bot.getFileLink(msg.sticker.file_id);
-                const resp = await axios.get(link, { responseType: 'arraybuffer' });
-                imageBuffer = Buffer.from(resp.data);
-                mimeType = "image/webp";
-            } catch (e) { console.error("Ошибка стикера:", e.message); }
-        }
+    const { selected, last } = directChat ? { selected:{} }
+      : conversationFollowups.selectFiles(followupToken,msg,threadId,text,file,sourceFollowup,clarifying);
+    const media = await attachments.load(selected,{
+      bot, axios, ai, config, downloadVoice, current:currentTurn,
+      transcript: source => room.entries.find(entry =>
+        entry.userId === source.owner && entry.messageId === source.messageId)?.transcript,
+    });
+    if (!currentTurn()) return;
+    if (media.error) {
+      return await sendRich(bot,chatId,{markdown:media.error},{...replyOpts(msg,threadId),shouldSend:currentTurn});
+    }
+    const imageBuffer = media.buffer || null;
+    const mimeType = media.mimeType || 'image/jpeg';
+    const externalContext = media.externalContext || '';
+    if (selected.files?.length) {
+      currentMsgEntry.sourceUserIds = followupToken?.sourceUserIds || [];
+      if (!text.trim()) text = 'Прислано вложение. Выполни исходную просьбу или уточни, что сделать с вложением.';
     }
 
-    // 2. ФОТО (обычное или реплай)
-    else if (!directChat && (msg.photo || (msg.reply_to_message && msg.reply_to_message.photo))) {
-       try {
-         const photoObj = msg.photo ? msg.photo[msg.photo.length-1] : msg.reply_to_message.photo[msg.reply_to_message.photo.length-1];
-         const link = await bot.getFileLink(photoObj.file_id);
-         const resp = await axios.get(link, { responseType: 'arraybuffer' });
-         imageBuffer = Buffer.from(resp.data);
-         mimeType = "image/jpeg";
-         console.log(`[MEDIA] Фото скачано`);
-       } catch(e) { console.error("Ошибка фото:", e.message); }
-    }
-
-    // 3. ВИДЕО
-    else if (!directChat && (msg.video || (msg.reply_to_message && msg.reply_to_message.video))) {
-        const vid = msg.video || msg.reply_to_message.video;
-        // Лимит 20 МБ (Telegram API limit for getFile)
-        if (vid.file_size > 20 * 1024 * 1024) {
-            return sendRich(bot, chatId, { markdown: "🐢 Братан, видос жирный пиздец (больше 20мб). Я не грузчик, таскать такое. Сожми или обрежь." }, replyOpts(msg, threadId));
-        }
-        try {
-            await bot.sendChatAction(chatId, 'upload_video', getActionOptions(threadId));
-            const link = await bot.getFileLink(vid.file_id);
-            const resp = await axios.get(link, { responseType: 'arraybuffer' });
-            imageBuffer = Buffer.from(resp.data);
-            mimeType = vid.mime_type || "video/mp4";
-            console.log(`[MEDIA] Видео скачано (${mimeType})`);
-        } catch(e) { console.error("Ошибка видео:", e.message); }
-    }
-
-    // 4. ДОКУМЕНТЫ (PDF, TXT, CSV...)
-    else if (!directChat && (msg.document || (msg.reply_to_message && msg.reply_to_message.document))) {
-        const doc = msg.document || msg.reply_to_message.document;
-        const documentMime = String(doc.mime_type || 'application/octet-stream').toLowerCase();
-        const documentName = doc.file_name || 'document';
-        
-        // Список того, что Gemini точно ест
-        const allowedMimes = [
-            'application/pdf', 'application/x-javascript', 'text/javascript', 
-            'application/x-python', 'text/x-python', 'text/plain', 'text/html', 
-            'text/css', 'text/md', 'text/csv', 'text/xml', 'text/rtf'
-        ];
-
-        if (doc.file_size > 20 * 1024 * 1024) {
-            stopTyping();
-            return sendRich(bot, chatId, { markdown: "🐘 Не, файл тяжелый (больше 20мб). Я пас." }, replyOpts(msg, threadId));
-        }
-
-        const officeDocument = isOfficeDocument(documentName, documentMime);
-        const textDocument = isTextDocument(documentName, documentMime);
-        if (!allowedMimes.includes(documentMime) && !documentMime.startsWith('image/') && !officeDocument && !textDocument) {
-             stopTyping();
-             return sendRich(bot, chatId, {
-                 markdown: "🗿 Этот формат пока не читаю. Давай PDF, DOCX, PPTX, XLSX или обычный текст."
-             }, replyOpts(msg, threadId));
-        }
-
-        try {
-            await bot.sendChatAction(chatId, 'upload_document', getActionOptions(threadId));
-            const link = await bot.getFileLink(doc.file_id);
-            const resp = await axios.get(link, { responseType: 'arraybuffer' });
-            const documentBuffer = Buffer.from(resp.data);
-
-            if (officeDocument) {
-                const extracted = extractOfficeText(documentBuffer, {
-                    fileName: documentName,
-                    mimeType: documentMime,
-                    maxChars: config.officeTextMaxChars,
-                    maxExpandedBytes: config.officeExpandedMaxBytes,
-                });
-                externalContext = buildOfficePromptContext(extracted, documentName);
-                console.log(`[DOCUMENT] ${documentName}: ${extracted.kind}, ${extracted.text.length} симв.${extracted.truncated ? ' (сокращено)' : ''}`);
-            } else if (textDocument) {
-                const extracted = extractTextDocument(documentBuffer, {
-                    fileName: documentName, mimeType: documentMime,
-                    maxChars: config.officeTextMaxChars,
-                });
-                externalContext = buildTextPromptContext(extracted, documentName);
-                console.log(`[DOCUMENT] Text decoded (${extracted.encoding}, ${extracted.text.length} chars${extracted.truncated ? ', truncated' : ''})`);
-            } else {
-                // PDF и изображения оставляем мультимодальному пути:
-                // модель видит их исходную структуру и визуальный контекст.
-                imageBuffer = documentBuffer;
-                mimeType = documentMime;
-                console.log(`[MEDIA] Док скачан (${mimeType})`);
-            }
-        } catch(e) {
-            stopTyping();
-            console.error("Ошибка дока:", e.message);
-            return sendRich(bot, chatId, {
-                markdown: `Не смог разобрать файл: ${e.message}`
-            }, replyOpts(msg, threadId));
-        }
-    }
-
-    // 5. ССЫЛКА (если ничего другого нет)
-    // 5. ССЫЛКА (ищем в текущем тексте ИЛИ в реплае)
-    else if (!directChat && !imageBuffer) {
-        // Сначала ищем в том, что ты написал
-        let urlMatch = text.match(/https?:\/\/[^\s]+?\.(jpg|jpeg|png|webp|gif|bmp)/i);
-        
-        // Если нет, и это реплай — ищем в сообщении, на которое ответили
-        if (!urlMatch && msg.reply_to_message && (msg.reply_to_message.text || msg.reply_to_message.caption)) {
-             const replyText = msg.reply_to_message.text || msg.reply_to_message.caption;
-             urlMatch = replyText.match(/https?:\/\/[^\s]+?\.(jpg|jpeg|png|webp|gif|bmp)/i);
-        }
-
-        if (urlMatch) {
-            try {
-                const resp = await axios.get(urlMatch[0], { responseType: 'arraybuffer' });
-                imageBuffer = Buffer.from(resp.data);
-                if (urlMatch[0].endsWith('.webp')) mimeType = "image/webp";
-                else mimeType = "image/jpeg"; 
-                console.log(`[MEDIA] Картинка по ссылке скачана`);
-            } catch(e) {}
-        }
-    }
     const instruction = directChat
         ? 'Ты отвечаешь в личном чате. Игры, случайные розыгрыши и напоминания здесь недоступны. Не обещай выполнить такие действия.'
         : (msg.from.username ? storage.getUserInstruction(msg.from.username) : "");
@@ -1138,24 +1013,29 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     let answerAvailable = true;
     let hasFoundSources = false;
     let answerDelivered = false;
+    let deliveryRoute = 'reply';
+    let usage;
+    let clarification;
 
-    // Получаем профиль чата для контекста
-    const chatProfile = directChat ? {} : storage.getChatProfile(chatId);
-
-    // Если профиль чата пустой и есть достаточно истории — пробуем инициализировать
-    if (!directChat && !chatProfile.topic && chatHistory[historyKey] && chatHistory[historyKey].length >= 10) {
-        console.log(`[CHAT PROFILE] Профиль пуст, запускаю инициализацию для ${chatId}`);
-        initChatProfile(bot, chatId); // Асинхронно, не блокируем ответ
-    }
+    const resetSource = followupToken?.resetsSource;
+    const replyingToPrompt = file && !msg.caption && !msg.text && isReplyToBot
+        && /пришли|прикрепи|покажи|отправь|скинь|загрузи/iu.test(msg.reply_to_message?.text || '');
+    const replyText = replyingToPrompt ? msg.reply_to_message.text.replace(/https?:\/\/\S+/gi,'').trim()
+        : resetSource ? '' : clarifying?.question || ownQuestionFollowup?.sourceText
+          || msg.reply_to_message?.text || msg.reply_to_message?.caption || '';
+    const replyMeta = clarifying ? 'Это ответ на твой уточняющий вопрос. Продолжи исходную просьбу с этим уточнением.'
+      : resetSource ? '' : history.replyMeta(room,msg);
+    const focusPost = Boolean((msg.reply_to_message && !isReplyToBot && !ownQuestionFollowup)
+      || (resetSource && msg.reply_to_message));
+    const groupProfile = directChat ? {} : storage.getChatProfile(chatId);
+    const chatProfile = focusPost || isBusinessMessage ? { topic:groupProfile.topic, style:groupProfile.style } : groupProfile;
+    if (!directChat && !isBusinessMessage && !groupProfile.topic && room.entries.length >= 10) initChatProfile(chatId, room);
+    const visibleHistory = history.context(room, {current:currentMsgEntry, msg, source:sourceFollowup, token:followupToken, focusPost});
 
     try {
-    // Вытаскиваем текст реплая для контекста
-    const replyText = ownQuestionFollowup?.sourceText
-        || (msg.reply_to_message ? (msg.reply_to_message.text || msg.reply_to_message.caption || "") : "");
-
-    aiResponse = await ai.getResponse(
-        chatHistory[historyKey],
-        { sender: senderName, text: text, replyText: replyText, sourceContext: followupToken?.sourceContext },
+      aiResponse = await ai.getResponse(
+        visibleHistory,
+        { sender: currentMsgEntry.name, text, replyText, replyMeta, sourceContext: followupToken?.turnContext },
         imageBuffer,
         mimeType,
         instruction,
@@ -1163,34 +1043,34 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         !isDirectlyCalled,
         chatProfile, // <--- Передаём профиль чата
         externalContext,
-        directChat ? { failOnUnavailable: true } : { groupChat: ['group', 'supergroup'].includes(msg.chat.type), onFoundSources: () => { hasFoundSources = true; } }
-    );
-
-    console.log(`[DEBUG] 2. Ответ от AI получен! Длина: ${aiResponse ? aiResponse.length : "PUSTO"}`);
-    
-    if (!aiResponse) {
-        console.log(`[DEBUG] 🚨 ОШИБКА: AI вернул пустоту!`);
-        if (!directChat) sendRich(bot, config.adminId, { html: `<p>⚠️ <b>ALARM:</b> Gemini вернула пустую строку!</p><p>📂 Чат: <b>${escapeHtml(chatTitle)}</b></p>` }).catch(() => {});
-        answerAvailable = false;
-        aiResponse = getSychErrorReply("503 overloaded");
-
-    }
-    
-    } catch (err) {
-        console.error("[CRITICAL AI ERROR]:", err.message);
-        
-        // 1. ШЛЕМ ТЕХНИЧЕСКИЙ РЕПОРТ АДМИНУ (В личку)
-        if (!directChat) sendRich(bot, config.adminId, { html: `<h4>🔥 Gemini упала!</h4><p>Чат: <b>${escapeHtml(chatTitle)}</b></p><pre><code>${escapeHtml(err.message)}</code></pre>` }).catch(() => {});
-
-        // 2. ГЕНЕРИРУЕМ СМЕШНОЙ ОТВЕТ ДЛЯ ЧАТА
-        // Передаем текст ошибки в нашу новую функцию
-        answerAvailable = false;
-        aiResponse = directChat
-            ? 'Сейчас не могу ответить. Ответ не списан. Попробуй чуть позже.'
-            : getSychErrorReply(err.message);
+        directChat ? { failOnUnavailable: true } : {
+          groupChat: ['group', 'supergroup'].includes(msg.chat.type), ownerChat,
+          onFoundSources: () => { hasFoundSources = true; },
+          onClarification: question => { clarification = question; },
+          onRoute: route => { deliveryRoute = route; },
+          onUsage: value => { usage = value; },
+        }
+      );
+      if (!aiResponse) throw new Error('Empty answer');
+    } catch (error) {
+      console.error('[ANSWER] UNAVAILABLE');
+      answerAvailable = false;
+      deliveryRoute = 'unavailable';
+      aiResponse = directChat
+        ? 'Сейчас не могу ответить. Ответ не списан. Попробуй чуть позже.'
+        : getSychErrorReply(String(error?.message || ''));
     }
 
-    
+    const recordDelivery = (messageId, deliveredText) => {
+        if (!directChat) reportDelivery(started, deliveryRoute, usage);
+        if (!answerAvailable) return;
+        history.add(room, { sender:{id:config.botId}, text:deliveredText, messageId, relatedUserId:userId,
+          sourceUserIds: followupToken?.sourceUserIds });
+        const question = clarification || (ownerChat && ownerQuestion(deliveredText) ? deliveredText : '');
+        const confirmed = conversationFollowups.confirm(followupToken,messageId,{question});
+        if (confirmed && file && selected.files?.includes(file)) conversationFollowups.rememberFile(msg,threadId,file,last);
+    };
+
     // === ОТПРАВКА (rich markdown + авто-фоллбэк) ===
     if (isSilenced() || isStaleProfileReply()) { stopTyping(); return; }
     // Раньше тут "упрощали" разметку под legacy Markdown. Теперь наоборот — отдаём
@@ -1209,33 +1089,28 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
         // normalizeMd чинит пустую строку перед таблицей; sendRich сам ретраит без картинок
         // при битом медиа и падает в plain при ошибке парсинга.
         const sent = await sendRich(bot, chatId, { markdown: normalizeMd(formattedResponse) }, {
-            ...replyOpts(msg, threadId), ...(directChat ? { strictDelivery: true, shouldSend: () => !isSilenced() && !isStaleProfileReply() } : {})
+            ...replyOpts(msg, threadId), shouldSend:currentTurn, ...(directChat ? { strictDelivery:true } : {})
         });
 
-        answerDelivered = Number.isSafeInteger(sent?.messageId) && sent.messageId > 0;
-        stopTyping(); // <-- Всё, сообщение ушло, выключаем статус
+        answerDelivered = sent?.ok !== false && Number.isSafeInteger(sent?.messageId) && sent.messageId > 0;
+        stopTyping();
         if (isSilenced() || isStaleProfileReply()) return directChat ? answerAvailable && answerDelivered : undefined;
-        if (!directChat || answerAvailable) addToHistory(historyKey, "Сыч", aiResponse, config.botId, userId);
-        if (sent?.ok !== false) conversationFollowups.confirm(followupToken, sent?.messageId);
+        if (answerDelivered) recordDelivery(sent.messageId, formattedResponse);
 
     } catch (error) {
         if (isSilenced() || isStaleProfileReply()) { stopTyping(); return; }
         stopTyping(); // <-- Если ошибка, ОБЯЗАТЕЛЬНО выключаем
-        console.error(`[SEND ERROR]: ${error.message}`);
+        console.error('[SEND] RICH_FAILED');
         // Telegram may have accepted an uploaded gallery before the connection
         // failed. Sending the original answer again can duplicate the message.
         if (error.code === 'RICH_DELIVERY_UNCONFIRMED') return false;
 
         if (isBusinessMessage && /BUSINESS[_ ]?PEER[_ ]?INVALID|BUSINESSPEERINVALID/i.test(error.message)) {
-            console.log(`[BUSINESS SEND] Telegram отклонил отправку в chat=${chatId}. Обычно это значит, что peer недоступен для business-ответа или нет входящего окна 24ч.`);
-            sendRich(bot, config.adminId, { html: `<p>⚠️ <b>Business отправка отклонена Telegram</b></p><p>Чат: <b>${escapeHtml(chatTitle)}</b><br/>ID: <code>${chatId}</code></p><pre><code>${escapeHtml(error.message)}</code></pre>` }).catch(() => {});
+            console.warn('[BUSINESS SEND] PEER_UNAVAILABLE');
             return;
         }
 
         if (directChat) return false;
-
-        // Отчет админу
-        if (!directChat) sendRich(bot, config.adminId, { html: `<p>⚠️ <b>Ошибка отправки:</b></p><pre><code>${escapeHtml(error.message)}</code></pre><p>📂 Чат: <b>${escapeHtml(chatTitle)}</b> · 🆔 <code>${chatId}</code></p>` }).catch(() => {});
 
         // АВАРИЙНАЯ ОТПРАВКА (Если Markdown сломался или что-то еще)
         // Сохраняем свёрнутые цитаты даже при аварийной отправке.
@@ -1260,9 +1135,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
                 else allChunksConfirmed = false;
              }
              if (isSilenced() || isStaleProfileReply()) return;
-             addToHistory(historyKey, "Сыч", aiResponse, config.botId, userId);
-             if (allChunksConfirmed) conversationFollowups.confirm(followupToken, confirmedMessageId);
-        } catch (e2) { console.error("FATAL SEND ERROR (Даже аварийная не ушла):", e2.message); }
+             if (allChunksConfirmed) recordDelivery(confirmedMessageId,aiResponse);
+        } catch { console.error('[SEND] PLAIN_FAILED'); }
     }
 
     if (directChat) return answerAvailable && answerDelivered;
@@ -1272,14 +1146,12 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     // описание дешёвой нативной моделью и вшиваем прямо в запись истории этого сообщения.
     // Так по картинке можно спрашивать дальше (пока она в окне контекста), не отправляя
     // её в нейронку повторно. Точечный пересмотр пикселей — по реплаю на саму картинку.
-    if (imageBuffer && typeof mimeType === 'string' && mimeType.startsWith('image/') && currentMsgEntry) {
+    if (answerDelivered && Buffer.isBuffer(imageBuffer) && mimeType.startsWith('image/') && currentMsgEntry) {
         ai.describeImage(imageBuffer, mimeType).then(desc => {
-            if (desc) {
-                currentMsgEntry.text = `${currentMsgEntry.text ? currentMsgEntry.text + ' ' : ''}[🖼 на картинке: ${desc}]`;
-                const preview = desc.slice(0, 200).replace(/\s+/g, ' ').trim();
-                console.log(`[IMG MEMORY] Описание сохранено (${desc.length} симв.): ${preview}${desc.length > 200 ? '…' : ''}`);
+            if (desc && !isSilenced() && !isStaleProfileReply()) {
+                currentMsgEntry.text += ' [Описание фото ботом: ' + desc + ']';
             }
-        }).catch(e => console.error(`[IMG MEMORY] ${e.message}`));
+        }).catch(() => console.warn('[IMG MEMORY] UNAVAILABLE'));
     }
 
     // Relationship events are owned by the observer for every ordinary message.

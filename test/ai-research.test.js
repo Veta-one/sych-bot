@@ -324,19 +324,33 @@ test('a web answer uses the research model for planning and both reviews and the
   assert.equal(responses.length, 0);
 });
 
-test('explicit verification cannot be skipped by the classifier or by supplied material', async () => {
+test('explicit verification cannot be skipped when a safe topic is available', async () => {
   const { ai, calls } = harness();
-  ai.runLogicModel = async () => ({ needsSearch: false });
+  ai.runLogicModel = async () => ({ needsSearch: false, searchQuery: 'public product status' });
   await ai.getResponse([], { text: 'Сыч, проверь правдивость этого поста', sender: 'Тест' }, null, undefined, '', null, false, null, 'Unverified article claim');
   assert.match(calls[0].messages[1].content[0].text, /РЕЗУЛЬТАТ ПРОВЕРКИ ИСТОЧНИКОВ/);
+});
+
+test('a verification with no usable topic never ships an attachment as the query or invents a verdict', async () => {
+  const { ai, calls } = harness();
+  ai.runLogicModel = async () => ({ needsSearch: false });
+  ai.performSearch = async () => assert.fail('No public subject');
+  const reply = await ai.getResponse([], { text: 'Проверь правдивость этого поста' }, null, undefined, '',
+    null, false, null, 'Private example');
+  assert.match(reply, /искать|название/);
+  assert.equal(calls.length, 0);
 });
 
 test('planner failure still searches an explicit request and labels other current answers as unverified', async () => {
   const { ai, calls } = harness();
   ai.runLogicModel = async () => null;
   const plan = await ai.checkSearchNeeded('Сыч нагугли ссылку', '', null, 'Claim needing verification');
-  assert.equal(plan.needsSearch, true);
-  assert.match(plan.searchQuery, /Claim needing verification/);
+  assert.equal(plan.needsSearch, false);
+  assert.equal(plan.searchQuery, null);
+  assert.ok(plan.clarification);
+  const known = await ai.checkSearchNeeded('Сыч нагугли расписание музея Луны', '', null, 'Claim needing verification');
+  assert.equal(known.needsSearch, true);
+  assert.equal(known.searchQuery, 'расписание музея Луны');
   await ai.getResponse([], { text: 'Какие цены сейчас?', sender: 'Тест' });
   assert.match(calls[0].messages[1].content[0].text, /подтвердить не удалось/);
 });
@@ -884,9 +898,9 @@ function timedHarness() {
   });
   const researchBox = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/services/research.js'), 'utf8'), {
-    module: researchBox, URL, Date: ClockDate, console: { log() {} },
+    module: researchBox, URL, Date: ClockDate, AbortController, setTimeout: setTimer, clearTimeout: clearTimer, console: { log() {} },
     require: name => name === '../utils/async' ? asyncBox.exports
-      : name === '../utils/quotes' ? require('../src/utils/quotes') : require(name),
+      : name.startsWith('.') ? require(path.join(__dirname, '../src/services', name)) : require(name),
   });
   const groupBox = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/services/group-chat.js'), 'utf8'), {
@@ -1111,7 +1125,7 @@ test('group reads a supplied page at report length without independent fact chec
   assert.match(calls[1].body.messages[0].content, /Развёрнутый формат/);
 });
 
-test('a detailed external search or a consequential recommendation keeps the full verification chain', async () => {
+test('a historical investigation or a consequential recommendation keeps the full verification chain', async () => {
   for (const [text, detail] of [['Восстанови историю событий', 'detailed'], ['Стоит ли брать ипотеку?', 'brief']]) {
     const { ask, stats } = groupScenario({ action: 'search', query: 'example', detail }, 'Разбор');
     await ask(text);
@@ -1143,14 +1157,15 @@ test('group response preserves an explicit period and named domain, selecting on
   assert.equal(stats.reviews.length, 0);
 });
 
-test('unavailable group search still reaches the writer, never another review or invented sources', async () => {
+test('an offline provider stops a quick search before an ungrounded writer', async () => {
   const { ask, ai, stats, calls } = groupScenario({ action: 'search', query: 'event' },
-    { answer: 'Время не нашёл. Зато могу объяснить правила.', sourceIds: ['S1'] });
+    { answer: 'Завтра в полдень.', sourceIds: ['S1'] });
   ai.performSearch = async () => { throw Error('offline'); };
   const out = await ask('А когда они играют? И что за игра?');
-  assert.equal(out, 'Время не нашёл. Зато могу объяснить правила.');
+  assert.match(out, /поиск.*не сработал/iu);
+  assert.doesNotMatch(out, /полдень/);
   assert.equal(stats.reviews.length, 0);
-  assert.match(calls[1].body.messages[1].content, /"sources":\[\]/);
+  assert.equal(calls.length, 1);
 });
 
 test('group source list remains a list, without an extra audit', async () => {
@@ -1658,4 +1673,251 @@ test('web synthesis can finish with the last reserve after both earlier writers 
   assert.ok(signals.every(signal => signal.aborted));
   assert.equal(searches, 1);
   assert.ok(clock() <= 32000);
+});
+
+test('a follow-up can require Reddit even if the draft has opted out of web search', async () => {
+  for (const phrase of ['Глянь на реддите', 'А на редите?', 'Что пишут на Reddit?']) {
+    const { ask, calls, ai, stats } = groupScenario(
+      { action: 'reply', web: 'forbidden', localOnly: true, query: 'fictional editor release notes', answer: 'До пятницы.' },
+      { answer: 'Нашёл обсуждение редактора.', sourceIds: ['S1'] });
+    const searches = [];
+    ai.performSearch = async (q, opts) => {
+      searches.push({ q, opts });
+      return [{ url: 'https://www.reddit.com/r/synthetic/comments/123', content: 'Editor discussion.' }];
+    };
+    const result = await ask(phrase, { replyText: 'Обсуждаем редактор' });
+    assert.equal(searches.length, 1, phrase);
+    assert.deepEqual([...searches[0].opts.preferredDomains], ['reddit.com']);
+    assert.match(result, /reddit\.com/);
+    assert.doesNotMatch(result, /пятницы/);
+    assert.equal(calls.length, 2);
+    assert.equal(stats.reviews.length, 0);
+  }
+});
+
+test('missing current details and changing software features cannot slip through as general knowledge', async () => {
+  for (const [text, gaps] of [['Сколько сейчас стоит вход в музей Луны?', ['цена']],
+    ['В новой версии редактора выпилили же экспорт в SVG?', []],
+    ['Эта функция ещё доступна в новой версии?', []]]) {
+    const { ask, stats, calls } = groupScenario(
+      { action: 'reply', basis: 'knowledge', reference: 'identified', query: 'editor export availability', gaps, answer: 'Выдумка.' },
+      { answer: 'Вижу описание функции.', sourceIds: ['S1'] });
+    const result = await ask(text, { replyText: 'Редактор, экспорт SVG' });
+    assert.equal(stats.searches.length, 1, text);
+    assert.doesNotMatch(result, /Выдумка/);
+    assert.equal(calls.length, 2);
+    assert.equal(stats.reviews.length, 0);
+  }
+});
+
+test('a detailed ordinary lookup keeps one synthesis with no verification calls', async () => {
+  const { ask, stats, calls } = groupScenario({ action: 'search', detail: 'detailed', query: 'visitor timetable' },
+    { answer: 'Касса открывается в восемь.', sourceIds: ['S1'] });
+  const result = await ask('Расскажи подробнее, когда работает музей');
+  assert.match(result, /Касса/);
+  assert.equal(stats.searches.length, 1);
+  assert.equal(stats.reviews.length, 0);
+  assert.equal(calls.length, 2);
+});
+
+test('a data-free quick search ends without a writer and distinguishes no matches, timeout, and outage', async () => {
+  const answers = new Set();
+  for (const outcome of ['empty', 'timeout', 'failed']) {
+    const { ask, ai, calls, stats } = groupScenario({ action: 'search', query: 'synthetic editor end date' },
+      { answer: 'До пятницы.' });
+    let count = 0;
+    ai.performSearch = async () => {
+      count++;
+      if (outcome === 'empty') return [];
+      throw Object.assign(Error('no access'), { code: outcome === 'timeout' ? 'ETIMEDOUT' : 'EIO' });
+    };
+    const result = await ask('Поищи на Reddit, до какого числа действует предложение');
+    assert.match(result, /Reddit/i);
+    assert.doesNotMatch(result, /пятницы|точно нет|никто не|no access/);
+    answers.add(result);
+    assert.equal(calls.length, 1);
+    assert.equal(count, 1);
+    assert.equal(stats.reviews.length, 0);
+  }
+  assert.equal(answers.size, 3);
+});
+
+test('an unread link is not enough to generate a retelling or a quote', async () => {
+  const { ask, ai, calls } = groupScenario({ action: 'read' }, { answer: 'Автор написал неизвестное.' });
+  ai.extractUrl = async () => null;
+  const result = await ask('Перескажи статью по ссылке', { replyText: 'https://example.org/article' });
+  assert.doesNotMatch(result, /Автор написал/);
+  assert.match(result, /открыть|прочитать/);
+  assert.equal(calls.length, 1);
+});
+
+test('ordinary owner replies use one model turn, pass the selected quote once and remember a clarification', async () => {
+  let question;
+  const { ask, stats, calls } = groupScenario({ action: 'clarify', question: 'Уточни город?' });
+  const result = await ask('Во сколько сеанс?', { replyMeta: 'Выделение: вечерняя группа', replyText: 'Расписание кинозала.' },
+    { groupChat: false, ownerChat: true, onClarification: text => { question = text; } });
+  assert.equal(result, 'Уточни город?');
+  assert.equal(question, result);
+  assert.equal(stats.plans, 0);
+  assert.equal(calls.length, 1);
+  const input = JSON.stringify(calls[0].body.messages);
+  assert.equal(input.split('Во сколько сеанс?').length, 2);
+  assert.match(input, /вечерняя группа/);
+});
+
+test('forbidden internet or reading a link applies to all routes, including strict composition', async () => {
+  for (const mode of [{ groupChat: true }, { groupChat: false }, { failOnUnavailable: true }]) {
+    const { ask, ai, stats } = groupScenario({ action: 'search', query: 'irrelevant', readSources: true });
+    ai.runLogicModel = async () => ({ needsSearch: true, sourceUse: 'read', searchQuery: 'irrelevant' });
+    try {
+      await ask('Без интернета. Не открывай ссылку, переведи только заголовок', { replyText: 'Title https://example.org/' }, mode);
+    } catch (error) {
+      assert.ok(mode.failOnUnavailable && /PUBLIC_RESPONSE_UNAVAILABLE/.test(error.message));
+    }
+    assert.equal(stats.reads.length + stats.searches.length, 0);
+  }
+});
+
+test('a current command with no planning response can use just a public topic, never reply or attachment text', async () => {
+  for (const planner of [null, { needsSearch: false }]) {
+    const { ai } = harness();
+    ai.runLogicModel = async () => planner;
+    const plan = await ai.checkSearchNeeded('Сыч, поищи в интернете часы работы музея Луны',
+      'user: SENTINEL', null, 'Личные заметки SENTINEL', 'Содержимое файла SENTINEL');
+    assert.equal(plan.needsSearch, true);
+    assert.match(plan.searchQuery, /музея Луны/);
+    assert.doesNotMatch(plan.searchQuery, /Сыч|поищи|SENTINEL/);
+    const bare = await ai.checkSearchNeeded('А на Reddit?', '', null, 'Личные заметки SENTINEL');
+    assert.equal(bare.needsSearch, false);
+    assert.equal(bare.searchQuery, null);
+  }
+});
+
+test('first-pass search queries use the same privacy boundary as repairs', async () => {
+  for (const query of ['цена @synthetic_handle', 'Ответ person@example.org', 'пароль: hello',
+    'https://example.org/?token=PRIVATE', 'Телефон +7 (900) 000-00-01', 'Мой код 381257', 'Ответ участника 3 из переписки']) {
+    for (const groupChat of [true, false]) {
+      const { ask, ai, stats } = groupScenario({ action: 'search', query }, { question: 'Что искать?' });
+      ai.runLogicModel = async () => ({ needsSearch: true, searchQuery: query });
+      await ask('Поищи в интернете', { replyText: 'Данные для примера' }, { groupChat });
+      assert.equal(stats.searches.length, 0, query);
+    }
+  }
+});
+
+test('a visual video question never treats a transcript as evidence of what was on screen', async () => {
+  let subtitles = 0;
+  const { ai } = harness({ './youtube': { isYouTubeUrl: () => true, requiresVideoFrames: () => true,
+    selectYoutubeTranscriptMaxChars: () => 400, getYoutubeContext: async () => { subtitles++; return { text: 'Текст' }; },
+    buildYoutubePromptContext: () => 'Только слова' } });
+  ai.runLogicModel = async () => ({ needsSearch: false, sourceUse: 'read' });
+  const answer = await ai.getResponse([], { text: 'Какого цвета куртка на 30:45?', replyText: 'https://youtu.be/abcdefghijk' });
+  assert.equal(subtitles, 0);
+  assert.match(answer, /кадр|скрин/);
+});
+
+test('an exact post uses its own public address and rejects a different status returned by extraction', async () => {
+  const post = 'https://x.com/demo/status/410';
+  for (const [actual, ok] of [['https://twitter.com/demo/status/410', true], ['https://x.com/demo/status/409', false]]) {
+    const { ask, calls, ai, stats } = groupScenario(
+      { action: 'reply', answer: 'По памяти.', basis: 'knowledge' },
+      { answer: 'В тексте сказано про новый зал.', sourceIds: ['S1'] });
+    const extracted = [];
+    ai.extractUrl = Object.getPrototypeOf(ai).extractUrl.bind(ai);
+    ai.tavilyClient = { extract: async urls => {
+      extracted.push(...urls);
+      return { results: [{ url: actual, rawContent: 'Открываем новый зал.' }] };
+    } };
+    const out = await ask('Что именно написал автор? Дай цитату из поста.', { replyText: post });
+    assert.deepEqual(extracted, [post]);
+    assert.equal(stats.searches.length + stats.reviews.length, 0);
+    assert.doesNotMatch(out, /По памяти/);
+    if (ok) {
+      assert.match(out, /новый зал/);
+      assert.match(out, /status\/410/);
+    } else {
+      assert.doesNotMatch(out, /новый зал/);
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test('a topic-specific lookup observes successful and failed model attempts without inventing a price', async () => {
+  const { ask, ai, stats } = groupScenario();
+  let calls = 0, metric;
+  ai.openai.chat.completions.create = async () => {
+    calls++;
+    if (calls === 2) throw Error('unavailable');
+    const content = JSON.stringify({ action: 'search', query: 'demo museum' });
+    return { usage: { cost: 0.0007, total_tokens: 300 }, choices: [{ finish_reason: 'stop', message: { content } }] };
+  };
+  ai.keys = ['mock'];
+  ai.groupModel = { generateContent: async () => ({ response: { candidates: [{ finishReason: 'STOP' }],
+    usageMetadata: { totalTokenCount: 400 }, text: () => JSON.stringify({ answer: 'Найдено.', sourceIds: ['S1'] }) } }) };
+  const out = await ask('Когда открытие?', {}, { onUsage: data => { metric = data; } });
+  assert.match(out, /Найдено/);
+  assert.equal(stats.searches.length, 1);
+  assert.deepEqual({ ...metric }, { attempts: 3, priced: 1, cost: 0.0007, tokens: 700 });
+});
+
+test('a non-detailed verification cannot accumulate search, draft and audit timeouts', async () => {
+  const { ai, drive, clock, delay } = timedHarness();
+  const signals = [];
+  let plans = 0;
+  ai.openai.chat.completions.create = async (body, options) => {
+    if (plans++ === 0) return { choices: [{ finish_reason: 'stop', message: {
+      content: JSON.stringify({ action: 'verify', query: 'demo project status' }) } }] };
+    signals.push(options?.signal);
+    return delay(65000, options?.signal, { choices: [{ finish_reason: 'stop', message: { content: 'Не выпускать' } }] });
+  };
+  ai.reviewEvidence = async () => delay(12000, null, { claims: [{ claim: 'Kazakhstan supported.', status: 'supported',
+    sourceId: 'S1', quote: 'Kazakhstan is supported for Claude.ai.' }], sufficient: true, addressesQuestion: true });
+  ai.nativeModel = { generateContent: async (_body, options) => {
+    signals.push(options?.signal);
+    return delay(65000, options?.signal, { response: { text: () => 'Не выпускать', candidates: [{}] } });
+  } };
+  const out = await drive(ai.getResponse([], { text: 'Проверь достоверность сведений о продукте' },
+    null, undefined, '', null, false, null, '', { groupChat: true }));
+  assert.ok(clock() <= 45000, String(clock()));
+  assert.doesNotMatch(out, /Не выпускать/);
+  assert.match(out, /example\.org/);
+  assert.ok(signals.length > 0 && signals.every(signal => signal?.aborted));
+});
+
+test('a conversion follow-up gets the nearest duration with units and skips web and extra calls', async () => {
+  const { ai, calls, stats } = groupScenario({ action: 'reply', basis: 'reasoning', answer: 'Понятно.' });
+  const reply = await ai.getResponse([{ role: 'Даня', text: 'Пришлось ждать 2 дня' },
+    { role: 'Инна', text: 'Осталось 13 суток.' }, { role: 'Сыч', text: 'Хорошо' }],
+    { sender: 'Даня', text: 'Сыч, а это сколько минут?' }, null, undefined, '', null, false, null, '', { groupChat: true });
+  assert.match(reply.replace(/\s/g, ''), /18720/);
+  assert.match(reply, /13 суток/);
+  assert.equal(stats.searches.length + stats.reviews.length + calls.length, 0);
+  const ambiguous = await ai.getResponse([], { sender: 'Даня', text: 'А это сколько минут?',
+    replyText: 'Вариант один 5 часов, второй 6 часов' }, null, undefined, '', null, false, null, '', { groupChat: true });
+  assert.equal(ambiguous, 'Понятно.');
+  assert.equal(calls.length, 1);
+});
+
+test('no text evidence means a bogus source ID cannot turn into an opening time in the renderer', () => {
+  const { render } = require('../src/services/group-chat');
+  const result = { hasMaterial: false, searchAttempted: true, searchOutcome: 'failed',
+    foundSources: [], sources: [], images: [] };
+  const out = render({ answer: 'Касса открыта до 20:10.', sourceIds: ['S99'] }, result);
+  assert.doesNotMatch(out, /20:10/);
+  assert.match(out, /поиск/iu);
+});
+
+test('a specific post is available to the reader, without opening it for a creative request', async () => {
+  const { ask, stats } = groupScenario({ action: 'reply', basis: 'conversation', answer: 'Держи шутку.' });
+  assert.equal(await ask('Придумай шутку к этому посту', { replyText: 'https://x.com/demo/status/321' }), 'Держи шутку.');
+  assert.equal(stats.reads.length + stats.searches.length, 0);
+});
+
+test('no search term derived from the first instruction may include original personal turn data', async () => {
+  for (const text of ['Погугли в интернете', 'Сыч, найди мой номер', 'Поищи в интернете что написано в этом файле']) {
+    const { ask, stats } = groupScenario({ action: 'reply', web: 'forbidden', answer: 'Не знаю.' },
+      { question: 'Что искать?' });
+    await ask(text, { replyText: 'SYNTHETIC_PRIVATE_TEXT' });
+    assert.equal(stats.searches.length, 0, text);
+  }
 });

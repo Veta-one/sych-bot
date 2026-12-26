@@ -4,7 +4,10 @@ const DAY = 86400000;
 // Only an immediate interrogative after the verb: a time before it ("через час")
 // still goes to scheduling. This guard cannot be overridden by a model guess.
 function isRecallQuestion(text) {
-  return /(?:^|[^а-яёa-z])напомни(?:\s+мне)?[\s,:;—-]+(?:пожалуйста[\s,:;—-]+)?(?:во\s+сколько|сколько|когда|как|почему|зачем|где|куда|откуда|кто|кого|какой|какая|какие|что)(?=$|[^а-яёa-z])/i.test(text);
+  const match = /(?<![а-яёa-z])напомни(?:\s+мне)?[\s,:;—-]+(?:пожалуйста[\s,:;—-]+)?(?:во\s+сколько|сколько|когда|как|почему|зачем|где|куда|откуда|кто|кого|какой|какая|какие|что)(?=$|[^а-яёa-z])/i.exec(text);
+  if (!match) return false;
+  const before = normalize(text.slice(0, match.index).split(/[!?;\n]|\.\s/).at(-1));
+  return !/(?<![а-я])(?:сегодня|(?:после)?завтра|через|в\s+\d{1,2}|(?:к|на)\s+\d{1,2}|\d{1,2}:\d\d|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)(?![а-я])/u.test(before);
 }
 const words = { ноль: 0, один: 1, одна: 1, одну: 1, два: 2, две: 2, три: 3, четыре: 4,
   пять: 5, шесть: 6, семь: 7, восемь: 8, девять: 9, десять: 10, одиннадцать: 11,
@@ -31,21 +34,85 @@ function duration(text) {
   return !invalid && !remaining && total > 0 ? total : null;
 }
 
+// An explicit city changes both the calendar day and the offset. Resolve
+// named zones locally through ICU, including transitions at the target date.
+const zones = [
+  ['Москва', 'Europe/Moscow', /^(?:мск|msk|москв[аеы]|московск(?:ому|ое|ого))$/],
+  ['Санкт-Петербург', 'Europe/Moscow', /^(?:спб|питеру?|(?:санкт-)?петербург[ау]?)$/],
+  ['Калининград', 'Europe/Kaliningrad', /^калининград(?:[ау]|скому|ское)?$/],
+  ['Самара', 'Europe/Samara', /^самар(?:[аеы]|скому|ское)$/],
+  ['Екатеринбург', 'Asia/Yekaterinburg', /^(?:екб|екатеринбург(?:[ау]|скому|ское)?)$/],
+  ['Омск', 'Asia/Omsk', /^омск(?:[ау]|ому|ое)?$/],
+  ['Новосибирск', 'Asia/Novosibirsk', /^новосибирск(?:[ау]|ому|ое)?$/],
+  ['Красноярск', 'Asia/Krasnoyarsk', /^красноярск(?:[ау]|ому|ое)?$/],
+  ['Иркутск', 'Asia/Irkutsk', /^иркутск(?:[ау]|ому|ое)?$/],
+  ['Якутск', 'Asia/Yakutsk', /^якутск(?:[ау]|ому|ое)?$/],
+  ['Владивосток', 'Asia/Vladivostok', /^владивосток(?:[ау]|скому|ское)?$/],
+  ['Магадан', 'Asia/Magadan', /^магадан(?:[ау]|скому|ское)?$/],
+  ['Камчатка', 'Asia/Kamchatka', /^камчат(?:к[аеи]|скому|ское)$/],
+  ['Лондон', 'Europe/London', /^лондон(?:[ау]|скому|ское)?$/],
+  ['Берлин', 'Europe/Berlin', /^берлин(?:[ау]|скому|ское)?$/],
+  ['Нью-Йорк', 'America/New_York', /^нью-йорк(?:[ау]|скому|ское)?$/],
+];
+
+function readZone(text, onlyTime = false) {
+  const fixed = [...text.matchAll(/(?<![a-z])(?:utc|gmt)(?:\s*([+-])(\d{1,2})(?::(\d{2}))?)?(?![a-z\d:+-])/gi)];
+  const names = new Set();
+  for (const token of text.matchAll(/(?<![а-яёa-z-])([а-яёa-z-]+)(?![а-яёa-z-])/gi)) {
+    const word = token[1].toLowerCase().replace(/ё/g, 'е');
+    const known = zones.find(([, , pattern]) => pattern.test(word));
+    const before = text.slice(Math.max(0, token.index - 60), token.index);
+    const afterPo = /(?:^|\s)по\s+(?:времени\s+)?$/i.test(before);
+    const timeLabel = /^\s+врем(?:я|ени)(?![а-я])/i.test(text.slice(token.index + word.length));
+    if (known && (onlyTime || afterPo || timeLabel || /^(?:мск|msk|екб|спб)$/.test(word))) {
+      names.add(known);
+    } else if (afterPo && !['времени', 'utc', 'gmt'].includes(word)
+      && (onlyTime || timeLabel || /^[А-ЯЁ]/.test(token[1]) || /(?:ску|бургу)$/.test(word)
+          || /\d\s+по\s+(?:времени\s+)?$/i.test(before))) {
+      const start = token.index - before.match(/по\s+(?:времени\s+)?$/i)[0].length;
+      const end = token.index + word.length;
+      return { issue: 'zone', literal: text.slice(start, end) + (text.slice(end).match(/^\s+времени/i)?.[0] || '') };
+    }
+  }
+  if (fixed.length + names.size > 1 || (!fixed.length && /(?:utc|gmt)\s*[+-]/i.test(text))) return { issue: 'zone' };
+  if (fixed.length) {
+    const [, sign, hours = 0, mins = 0] = fixed[0];
+    const offset = (Number(hours) * 60 + Number(mins)) * (sign === '-' ? -1 : 1);
+    if (Number(mins) > 59 || Math.abs(offset) > 14 * 60) return { issue: 'zone' };
+    return { offset, literal: fixed[0][0] };
+  }
+  if (names.size) {
+    const [label, name] = [...names][0];
+    return { label, name };
+  }
+  return null;
+}
+
+function offsetAt(zone, instant) {
+  if (!zone?.name) return zone?.offset ?? DEFAULT_OFFSET;
+  const value = new Intl.DateTimeFormat('en', { timeZone: zone.name, timeZoneName: 'longOffset' })
+    .formatToParts(instant).find(part => part.type === 'timeZoneName')?.value;
+  const [, sign, hours, mins] = value.match(/^GMT([+-])(\d\d):(\d\d)$/) || [];
+  return sign ? (Number(hours) * 60 + Number(mins)) * (sign === '-' ? -1 : 1) : 0;
+}
+
 function parseReminderTime(expression, { now = Date.now(), referenceDate = now } = {}) {
   const text = normalize(expression);
   if (/кажд|ежеднев|еженедел/.test(text)) return { issue: 'recurring' };
+  if (/(?:^|\s)(?:не|или|либо)(?:\s|$)/.test(text)) return { issue: 'ambiguous' };
   if (/(?:^|\s)через(?:\s|$)/.test(text)) {
     const delay = duration(text);
     if (!delay) return { issue: 'time' };
     const timestamp = Number(referenceDate) + delay;
     return timestamp > now ? { timestamp } : { issue: 'past' };
   }
-  if (/следующ(?:ем|ей)\s+(?:месяц|недел)|через|половин|четверть|после обеда/.test(text)) return { issue: 'time' };
-  let offset = /мск|msk|москв/.test(text) ? 180 : DEFAULT_OFFSET;
-  const zone = text.match(/(?:utc|gmt)\s*([+-])(\d{1,2})(?::(\d{2}))?/);
-  if (zone) offset = (Number(zone[2]) * 60 + Number(zone[3] || 0)) * (zone[1] === '-' ? -1 : 1);
-  if (Math.abs(offset) > 14 * 60) return { issue: 'time' };
-  const withoutZone = text.replace(/(?:utc|gmt)\s*[+-]\d{1,2}(?::\d{2})?/, '');
+  if (/следующ(?:ем|ей)\s+(?:месяц|недел)|через|половин|четверть|(?:^|\s)(?:после|до|около)\s/.test(text)) return { issue: 'time' };
+  const zone = readZone(text, true);
+  if (zone?.issue) return zone;
+  if (!Number.isFinite(new Date(Number(referenceDate)).getTime())) return { issue: 'date' };
+  const offset = offsetAt(zone, Number(referenceDate));
+  const withoutZone = zone?.literal ? text.replace(zone.literal, '') : text;
+  if ((withoutZone.match(/\b\d{1,2}:\d\d\b/g) || []).length > 1) return { issue: 'ambiguous' };
   const clock = withoutZone.match(/(?:^|[^\d])(\d{1,2}):(\d{2})(?!\d)/)
     || withoutZone.match(/(?:^|\s)(?:в|к|на)\s+(\d{1,2})(?:\s+(\d{2}))?(?!\d)/)
     || withoutZone.match(/^(\d{1,2})$/);
@@ -79,11 +146,17 @@ function parseReminderTime(expression, { now = Date.now(), referenceDate = now }
   }
   const date = new Date(Date.UTC(year, month, day, hour, minute));
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day) return { issue: 'date' };
-  const timestamp = date.getTime() + shift * DAY - offset * MINUTE;
-  return Number.isFinite(timestamp) && timestamp > now ? { timestamp } : { issue: 'past' };
+  const wallTime = date.getTime() + shift * DAY;
+  const offsets = zone?.name ? new Set([offsetAt(zone, wallTime - DAY), offsetAt(zone, wallTime + DAY)]) : [offset];
+  const possible = [...offsets].filter(value => offsetAt(zone, wallTime - value * MINUTE) === value);
+  if (possible.length !== 1) return { issue: 'zone' }; // clock skipped or repeated during a DST change
+  const timestamp = wallTime - possible[0] * MINUTE;
+  if (!Number.isFinite(timestamp) || timestamp <= now) return { issue: 'past' };
+  return { timestamp, ...(zone ? { zone } : {}) };
 }
 
 const questions = {
+  zone: 'Укажи часовой пояс числом, например «завтра в 10:00 UTC+7».',
   time: 'Когда напомнить? Укажи время, например «завтра в 12:00» или «через час».',
   date: 'На какую дату поставить напоминание? Укажи дату и время.',
   past: 'Это время уже прошло. На какую будущую дату и время напомнить?',
@@ -94,36 +167,90 @@ const questions = {
 
 function clarification(reason = 'time') { return { kind: 'clarify', question: questions[reason] || questions.time }; }
 
+function subjectFromRequest(text, quotes) {
+  // Keep the actual request. A model paraphrase may have lost a negative
+  // or changed a quantity. Strip each literal time quote only once.
+  for (const quote of quotes) {
+    const at = text.toLowerCase().indexOf(quote.toLowerCase());
+    if (at >= 0) text = text.slice(0, at) + ' ' + text.slice(at + quote.length);
+  }
+  return text.replace(/\nУточнение пользователя:\s*/gi, ' ')
+    .replace(/^\s*(?:сыч|sych)(?![а-яёa-z])/i, '')
+    .replace(/(?<![а-яёa-z])(?:напомни|напоминай)(?:\s+мне)?(?![а-яёa-z])/i, ' ')
+    .replace(/(?<![а-яёa-z])пожалуйста(?![а-яёa-z])/gi, ' ')
+    .replace(/^[\s,.:;!?-]+|[\s,;]+$/g, '').replace(/^что\s+/i, '').replace(/\s+/g, ' ')
+    .replace(/\s+([.,;!?])/g, '$1').trim();
+}
+
+function completeTimeQuote(source, quote) {
+  if (typeof quote !== 'string' || !quote.trim()) return false;
+  const fragment = quote.trim().toLowerCase();
+  const at = source.toLowerCase().indexOf(fragment);
+  if (at < 0) return false;
+  const splitsToken = (a, b) => a && b && (/^\d\d$/.test(a + b) || /^\p{L}\p{L}$/u.test(a + b));
+  return !splitsToken(source[at - 1], fragment[0])
+    && !splitsToken(fragment.at(-1), source[at + fragment.length]);
+}
+
+function missingTimePart(source, expression) {
+  const full = normalize(source), quoted = normalize(expression);
+  // An unambiguous relative timer may be followed by a date belonging to
+  // the subject, e.g. "через 10 минут купить билеты на 13:00".
+  if (/^через /.test(quoted) && duration(quoted) && full.includes(quoted)) {
+    const tail = full.slice(full.indexOf(quoted) + quoted.length).trimStart();
+    return /^(?:и\s+)?(?:\d+\s*)?(?:минут|час|дня|дней|сутки|недел|полчаса|или |либо )/.test(tail) ? 'time' : null;
+  }
+  const calendar = /(?<![а-я])(?:сегодня|(?:после)?завтра|понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)(?![а-я])|\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b|\b\d{4}-\d\d-\d\d\b|\b\d{1,2} (?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?: \d{4})?/g;
+  const clock = /\b\d{1,2}:\d{2}\b|(?<![а-я])(?:утра|вечера|вечером|ночи|после|через|около)(?![а-я])/g;
+  for (const [pattern, issue] of [[calendar, 'date'], [clock, 'time']]) {
+    const parts = new Set(quoted.match(pattern));
+    if ((full.match(pattern) || []).some(part => !parts.has(part))) return issue;
+  }
+  const originalZone = readZone(source);
+  const quotedZone = readZone(expression, true);
+  if (originalZone?.issue || quotedZone?.issue || (originalZone
+    && (originalZone.name !== quotedZone?.name || originalZone.offset !== quotedZone?.offset))) return 'zone';
+  return null;
+}
+
 function resolveReminderDecision(parsed, { userText, contextText = '', contextDate, now = Date.now() }) {
   if (isRecallQuestion(userText)) return { kind: 'answer' };
   if (!parsed || !['answer_now', 'schedule', 'clarify', 'cancel'].includes(parsed.intent)) return { kind: 'error' };
   if (parsed.intent === 'answer_now') return { kind: 'answer' };
   if (parsed.intent === 'cancel') return { kind: 'cancel' };
   if (parsed.intent === 'clarify') return clarification(parsed.missing);
-  let reminderText = typeof parsed.reminderText === 'string' ? parsed.reminderText.trim() : '';
-  if (!reminderText && !contextText.trim()) return clarification('subject');
   if (/кажд|ежеднев|еженедел/i.test(userText)) return clarification('recurring');
-  const source = parsed.timeSource === 'request' ? userText : parsed.timeSource === 'context' ? contextText : '';
-  const quotes = parsed.timeQuotes;
-  if (!source || !Array.isArray(quotes) || !quotes.length || quotes.some(q => typeof q !== 'string' || !q.trim() || !source.toLowerCase().includes(q.toLowerCase()))) return clarification();
+  let source = parsed.timeSource === 'request' ? userText : parsed.timeSource === 'context' ? contextText : '';
+  let quotes = parsed.timeQuotes;
+  if (!source || !Array.isArray(quotes) || !quotes.length || quotes.some(q => !completeTimeQuote(source, q))) return clarification();
+  const request = source.split('\nУточнение пользователя: ');
+  if (parsed.timeSource === 'request' && request.length > 1) {
+    const previous = readZone(request[0]);
+    const latest = readZone(request.at(-1), true);
+    if (previous?.issue && previous.literal && latest && !latest.issue) {
+      // The requested numeric clarification supersedes the unsupported city.
+      source = source.replace(previous.literal, '');
+      userText = source;
+      quotes = quotes.map(q => q.replace(previous.literal, '').trim()).filter(Boolean);
+    }
+  }
   const expression = quotes.join(' ');
   // Losing a day or timezone in extraction must not silently change the deadline.
-  if (/сегодня|завтра/i.test(source) && !/сегодня|завтра/i.test(expression)) return clarification('date');
-  if (/мск|msk|москв/i.test(source) && !/мск|msk|москв/i.test(expression)) return clarification();
-  if (/(?:utc|gmt)\s*[+-]/i.test(source) && !/(?:utc|gmt)\s*[+-]/i.test(expression)) return clarification();
+  const missing = missingTimePart(source, expression);
+  if (missing) return clarification(missing);
   // For a bare reply request, retain the actual announcement, including its
   // details, instead of trusting a model to invent or shorten the subject.
-  let subject = userText.toLowerCase();
-  if (parsed.timeSource === 'request') for (const quote of quotes) subject = subject.replace(quote.toLowerCase(), '');
-  if (typeof parsed.offsetQuote === 'string' && parsed.offsetQuote) subject = subject.replace(parsed.offsetQuote.toLowerCase(), '');
-  subject = subject.replace(/уточнение пользователя:/g, '').replace(/об этом|про это|о н[её]м|о ней/g, '')
-    .replace(/(?:^|[^а-яёa-z])(?:сыч|sych|напомни|напоминай|мне|пожалуйста)(?=$|[^а-яёa-z])/gi, ' ').replace(/[^а-яёa-z0-9]/gi, '');
-  if (!subject || !reminderText || /^(сыч|sych|напоминание)$/i.test(reminderText)) {
+  let reminderText = subjectFromRequest(userText, parsed.timeSource === 'request' ? quotes
+    : typeof parsed.offsetQuote === 'string' && parsed.offsetQuote ? [parsed.offsetQuote] : []);
+  if (!reminderText || /^(?:мне|об этом|про это|о н[её]м|о ней|напоминание)[.?!]*$/i.test(reminderText)) {
     if (!contextText.trim()) return clarification('subject');
     reminderText = contextText.trim();
   }
   // A bare reply to a post with several clock times needs disambiguation.
-  if (parsed.timeSource === 'context' && (contextText.match(/\b\d{1,2}:\d{2}\b/g) || []).length > 1) return clarification('ambiguous');
+  if (parsed.timeSource === 'context') {
+    const announcement = contextText.replace(/(?:utc|gmt)\s*[+-]\d{1,2}(?::\d{2})?/gi, '');
+    if ((announcement.match(/\b\d{1,2}:\d{2}\b/g) || []).length > 1) return clarification('ambiguous');
+  }
   const time = parseReminderTime(expression, { now, referenceDate: parsed.timeSource === 'context' ? (contextDate || now) : now });
   if (time.issue) return clarification(time.issue);
   let timestamp = time.timestamp;
@@ -134,14 +261,21 @@ function resolveReminderDecision(parsed, { userText, contextText = '', contextDa
     timestamp -= offset;
   }
   if (timestamp <= now) return clarification('past');
-  return { kind: 'schedule', targetTime: new Date(timestamp).toISOString(), reminderText };
+  return { kind: 'schedule', targetTime: new Date(timestamp).toISOString(), reminderText,
+    ...(time.zone ? { zone: time.zone } : {}) };
 }
 
 function reminderConfirmation(reminder) {
-  const when = new Date(reminder.targetTime).toLocaleString('ru-RU', {
-    timeZone: 'Asia/Yekaterinburg', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  const target = Date.parse(reminder.targetTime);
+  const offset = offsetAt(reminder.zone, target);
+  const when = new Date(target + offset * MINUTE).toLocaleString('ru-RU', {
+    timeZone: 'UTC', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
   });
-  return `⏰ Напомню ${when} (Екатеринбург, UTC+5).\n${reminder.reminderText}`;
+  const minutes = Math.abs(offset) % 60;
+  const suffix = minutes ? ':' + String(minutes).padStart(2, '0') : '';
+  const city = reminder.zone ? reminder.zone.label : 'Екатеринбург';
+  const zone = 'UTC' + (offset < 0 ? '-' : '+') + Math.floor(Math.abs(offset) / 60) + suffix;
+  return `⏰ Напомню ${when} (${city ? city + ', ' : ''}${zone}).\n${reminder.reminderText}`;
 }
 
 class PendingReminders {

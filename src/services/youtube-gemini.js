@@ -3,7 +3,8 @@ const {
   extractYouTubeVideoId,
   formatTimestamp,
   getYoutubeDetailLevel,
-  shouldUseYoutubeStartOffset,
+  requiresVideoFrames,
+  youtubeFocusSeconds,
 } = require('./youtube');
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
@@ -56,16 +57,21 @@ function buildYoutubeGeminiPlan(url, message, options = {}) {
   if (!videoId) throw new Error('Некорректная ссылка YouTube');
 
   const detailLevel = getYoutubeDetailLevel(message);
-  const requestedStartSeconds = extractYouTubeStartSeconds(url);
-  const useStartOffset = requestedStartSeconds > 0 && shouldUseYoutubeStartOffset(message);
   const model = options.model || DEFAULT_MODEL;
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const question = normalizeQuestion(message) || 'Перескажи содержание видео.';
+  const frames = requiresVideoFrames(question);
+  const start = extractYouTubeStartSeconds(url);
+  const focus = youtubeFocusSeconds(question, start) ?? (frames && start ? start : null);
+  const requestedStartSeconds = focus ?? start;
+  const useStartOffset = focus !== null && focus > 0;
 
   const videoMetadata = { fps: 0.1 };
   if (useStartOffset) videoMetadata.start_offset = `${requestedStartSeconds}s`;
 
-  const scopeInstruction = useStartOffset
+  const scopeInstruction = frames
+    ? (focus === null ? 'Найди в кадрах упомянутую деталь.' : `Рассмотри деталь именно у отметки ${formatTimestamp(focus)}.`)
+    : useStartOffset
     ? `Анализируй видео начиная с отметки ${formatTimestamp(requestedStartSeconds)} и до конца.`
     : 'Анализируй весь ролик от начала до конца; стартовая отметка в исходной ссылке не ограничивает пересказ.';
 
@@ -75,15 +81,19 @@ function buildYoutubeGeminiPlan(url, message, options = {}) {
     'Не используй веб-поиск и не подменяй увиденное сведениями о похожих роликах.',
     'Отделяй факты из видео от осторожных выводов. Если что-то не удалось расслышать или увидеть, прямо отметь неопределённость.',
     scopeInstruction,
-    DETAIL_INSTRUCTIONS[detailLevel],
+    frames
+      ? 'Ответь только по видимым деталям. Если кадр отсутствует, предмет не виден или распознать его надёжно нельзя, верни только FRAME_UNAVAILABLE. По речи и субтитрам не угадывай.'
+      : DETAIL_INSTRUCTIONS[detailLevel],
     `Запрос пользователя: ${question}`,
-    'Верни только нейтральный фактический конспект на русском языке, пригодный как контекст для другой модели.',
+    frames ? 'Верни краткое наблюдение на русском или указанный маркер.'
+      : 'Верни только нейтральный фактический конспект на русском языке, пригодный как контекст для другой модели.',
   ].join('\n');
 
   const cacheKey = [
     model,
     videoId,
     detailLevel,
+    frames ? 'frames' : 'summary',
     useStartOffset ? requestedStartSeconds : 0,
     question.toLowerCase(),
   ].join(':');
@@ -92,6 +102,7 @@ function buildYoutubeGeminiPlan(url, message, options = {}) {
     cacheKey,
     canonicalUrl,
     detailLevel,
+    frames,
     maxOutputTokens: OUTPUT_TOKEN_BUDGETS[detailLevel],
     model,
     prompt,
@@ -203,10 +214,14 @@ async function requestYoutubeGeminiAnalysis(apiKey, plan, options = {}) {
 
   const text = extractResponseText(data);
   if (!text) throw new Error('Gemini не вернул анализ YouTube-видео');
+  if (plan.frames && /^["'*`\s]*FRAME_UNAVAILABLE\b/i.test(text)) {
+    return { cached: false, framesUnavailable: true, text: '', usage: readUsageMetadata(data) };
+  }
 
   const value = {
     cached: false,
     detailLevel: plan.detailLevel,
+    frames: plan.frames,
     model: plan.model,
     requestedStartSeconds: plan.requestedStartSeconds,
     text,
@@ -225,7 +240,9 @@ async function requestYoutubeGeminiAnalysis(apiKey, plan, options = {}) {
 }
 
 function buildYoutubeGeminiPromptContext(analysis) {
-  const scope = analysis.useStartOffset && analysis.requestedStartSeconds
+  const scope = analysis.frames
+    ? (analysis.useStartOffset ? `Кадр у отметки ${formatTimestamp(analysis.requestedStartSeconds)}` : 'Отдельные видимые детали')
+    : analysis.useStartOffset && analysis.requestedStartSeconds
     ? `Фрагмент с ${formatTimestamp(analysis.requestedStartSeconds)} до конца`
     : 'Весь ролик';
 
