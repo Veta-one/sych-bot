@@ -1071,6 +1071,65 @@ function groupScenario(...responses) {
   return { ...h, stats, ask };
 }
 
+test('only an explicit model request opens a recent picture and the next decision sees its pixels', async () => {
+  const img = Buffer.from('image-data-here');
+  const { ask, calls, stats } = groupScenario({ action:'inspect' },
+    { action:'reply', basis:'provided', answer:'Виден код F12.' });
+  let opens = 0, usage;
+  const text = await ask('Сыч, а что за значение?', {}, {
+    loadRecentPhoto: async () => { opens++; return {buffer:img,mimeType:'image/jpeg'}; },
+    onUsage: value => { usage = value; },
+  });
+  assert.equal(text,'Виден код F12.');
+  assert.equal(opens,1);
+  assert.equal(calls.length,2);
+  assert.equal(usage.attempts,2);
+  assert.ok(!JSON.stringify(calls[0].body).includes(img.toString('base64')));
+  assert.ok(JSON.stringify(calls[1].body).includes('data:image/jpeg;base64,'+img.toString('base64')));
+  assert.deepEqual(stats.searches,[]);
+  assert.equal(stats.reviews.length,0);
+});
+
+test('with a possible image a self-contained request still takes one call and opens no file', async () => {
+  const { ask, calls, stats } = groupScenario({ action:'reply', answer:'Пятница' });
+  let opens = 0;
+  assert.equal(await ask('Сыч, придумай кличку коту',{}, {loadRecentPhoto:async () => { opens++; }}),'Пятница');
+  assert.equal(calls.length,1);
+  assert.equal(opens,0);
+  assert.equal(stats.plans,0);
+});
+
+test('inspection can lead to one scoped lookup, and a correction is not a request for a full review', async () => {
+  const { ask, calls, stats } = groupScenario({ action:'inspect' },
+    { action:'search', query:'Atlas F12 user guide', basis:'external', check:false },
+    { answer:'В инструкции F12 относится к питанию.', sourceIds:['S1'] });
+  const result = await ask('Не то имелось в виду', {
+    sourceContext:{text:'Сыч, что обозначает F12?', urls:[]}, replyText:'Возможно, время.'
+  }, { loadRecentPhoto: async () => ({buffer:Buffer.from('meter'),mimeType:'image/png'}) });
+  assert.match(result,/питанию/);
+  assert.equal(calls.length,3);
+  assert.equal(stats.searches.length,1);
+  assert.equal(stats.searches[0][0],'Atlas F12 user guide');
+  assert.equal(stats.reviews.length,0);
+  assert.equal(stats.plans,0);
+  assert.ok(JSON.stringify(calls[1].body).includes('что обозначает F12'));
+});
+
+test('failed or repeated photo inspection cannot loop, guess or launch a web search', async () => {
+  for (const fail of [true,false]) {
+    const { ask, calls, stats } = groupScenario({action:'inspect'}, {action:'inspect'});
+    let opens = 0;
+    const answer = await ask('Сыч, что за число?',{}, {loadRecentPhoto:async () => {
+      opens++;
+      return fail ? {error:'Изображение недоступно'} : {buffer:Buffer.from('x'),mimeType:'image/jpeg'};
+    }});
+    assert.equal(opens,1);
+    assert.equal(calls.length,fail?1:2);
+    assert.match(answer,fail?/Изображение недоступно/:/фото|сним|фрагмент|строк/iu);
+    assert.equal(stats.searches.length+stats.reads.length+stats.plans,0);
+  }
+});
+
 test('group conversation respects contextual jokes and negation in a single call', async () => {
   for (const text of ['Сыч, а ты уверен, что ты сова?', 'Не ищи в интернете, придумай анекдот']) {
     const { ask, calls, stats } = groupScenario({ action: 'reply', answer: 'По ночам да.' });

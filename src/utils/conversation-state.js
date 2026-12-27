@@ -86,14 +86,15 @@ class ConversationHistory {
 
   // Explicit posts take precedence over a participant's unrelated earlier
   // requests. Own-question continuations still need the corresponding answer.
-  context(room, { current, msg, source, token, focusPost = false } = {}) {
-    if (focusPost) return [];
+  context(room, { current, msg, source, token, focusPost = false, photoQuestions } = {}) {
+    if (focusPost && !photoQuestions?.size) return [];
     const hidden = new Set([msg?.reply_to_message?.message_id, source?.sourceId, source?.botMessageId && source?.question
       ? source.botMessageId : null].filter(Boolean).map(String));
     const boundTexts = new Set(source?.sourceContext?.text.split('\n\n'));
     const previous = [];
     for (const entry of room.entries) {
       if (current && entry.sequence >= current.sequence) break;
+      if (focusPost && (!photoQuestions.has(entry.messageId) || /https?:\/\//i.test(entry.text))) continue;
       if (entry.messageId && hidden.has(entry.messageId)) continue;
       if (boundTexts.has(entry.text) || boundTexts.has('Уточнение собеседника: ' + entry.text)) continue;
       if (source && /https?:\/\//i.test(entry.text)

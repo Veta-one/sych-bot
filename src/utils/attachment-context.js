@@ -38,7 +38,7 @@ function fileFollowup(text) {
   return /^(?:а )?(?:(?:что(?: (?:там|было|написано|стоит))?|какое слово|какое число) )?(?:в|во|на) (?:перв|втор|трет|четв[её]рт|пят|последн|следующ|\d{1,3}-?)[а-яё]{0,3}(?: (?:строке|ячейке|пункте|столбце|листе|странице|слайде|кадре|абзаце|таблице))?$/iu.test(phrase);
 }
 
-function select({ msg, text, file, recent, source, clarifying }) {
+function select({ msg, text, file, recent, source, clarifying, photoHint }) {
   // A voice command already has its own transcript in the current request.
   const current = audio(file) ? null : file;
   const replied = fileOf(msg.reply_to_message);
@@ -73,10 +73,16 @@ function select({ msg, text, file, recent, source, clarifying }) {
   const continued = clarifying || referencesFile(text) || fileFollowup(text)
     || /строк|столбц|страниц|лист[аеу]|таблиц|кадр|слайд|что (?:было|написано|говорит)|(?:^|\s)а (?:в |во |на )?(?:перв|втор|трет|последн)|перепроверь/iu.test(text);
   if (ownFiles.length && continued) return { files:ownFiles };
+  // An exact reply to the bot about this sender's already opened image stays
+  // on the same image, even for a short correction with no file vocabulary.
+  if (viaBot && ownFiles.length === 1 && ownFiles[0] === photoHint && photo(photoHint)) {
+    return { files:ownFiles };
+  }
   if (!msg.reply_to_message && recent.length && referencesFile(text)) return { files:recent.slice(0,1) };
   if (/(?:мой |присланный |этот )?(?:файл|документ|фото|видео|скрин) (?:выше|который я)|в (?:мо[её]м|этом) файле/iu.test(text)) {
     return { error:RESEND };
   }
+  if (photoHint && photo(photoHint)) return { optional:photoHint };
   return {};
 }
 
@@ -153,4 +159,4 @@ async function load(selection, adapters) {
   return { buffer:media.length ? media : null, externalContext };
 }
 
-module.exports = { fileOf, fileFollowup, select, load };
+module.exports = { fileOf, fileFollowup, select, load, photo };

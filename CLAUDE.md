@@ -39,7 +39,9 @@ Auto-deployment triggers on push to `main` via GitHub Actions (`.github/workflow
    ```
 5. GitHub Actions автоматически деплоит на сервер — бот пересобирается для тестирования
 
-## Conversation and source selection (1.18.0)
+## Conversation and source selection (1.18.1)
+
+For an ambiguous group question the combined decision may ask to inspect a single recent photo belonging to the sender in the same topic. Offer this only when the runtime can provide it. The model gets no file IDs and cannot name any other attachment. The optional second decision with the image shares the existing planning deadline. An explicit photo reply needs no selection call. Keep short corrections tied to the original question. Only confirmed turns in this room about the selected photo may reappear in a focused reply. Respect deletion and cancellation at every read and delivery.
 
 Ordinary groups and the owner's normal direct chat use a combined reply or action via responsePolicy.groupChat or ownerChat. Keep strict publication, billing and hidden work on their own path. Don't add a verifier to ordinary dialogue or to short lookups. A request for detail concerns length. Use verify for a contested claim, consequential advice or a real investigation.
 
@@ -232,7 +234,7 @@ Tests: `reminders.test.js`, `conversation-routing.test.js`, `rich-message-id.tes
 - **History limit**: Keeps last 30 messages per chat
 - **Profile updates queue**: serialises observer writes; persisted message IDs prevent duplicate reputation events
 - **Relationship bands (1.16.13/1.16.15)**: profile-evidence.js derives the same trusted style for dossier headings/prose and ordinary/native replies: 0–19 dislike, 20–39 guarded, 40–59 neutral, 60–79 sympathy, 80–100 friend. Reputation now reflects participation throughout the public chat, not only attitude to the bot. Scope/reply author dependencies are checked after analysis and inside the storage queue; forgetting a context author invalidates affected reputation, while another author own exact evidence may remain. Failed requeues scrub forgotten reply context. Private memory entries have reputationEligible:false; ephemeral/paid dialogs, bots, sender_chat posts, commands, forwards and muted traffic cannot gain reputation. Queued observer work is in-memory and does not survive restart. Gemma classification can still be imperfect; these playful scores are subjective.
-- **Bot trigger pattern**: `/(?<![а-яёa-z])(сыч|sych)(?![а-яёa-z])/i`
+- **Calling the bot by name** requires exactly the standalone Cyrillic word `сыч`, case-insensitive, anywhere in the raw text, caption or transcript. Use `config.triggerRegex` without a prefix filter or a Latin alias. Match the name independently from deciding which quoted or forwarded text can direct actions. Preserve explicit Telegram calls, mutes, permission checks and command addressing.
 - **Timezone**: Yekaterinburg UTC+5 for time-aware responses
 
 ## Bot Commands (in-chat)

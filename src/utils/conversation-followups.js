@@ -1,6 +1,6 @@
 const FIVE_MINUTES = 5 * 60 * 1000;
 const { turnSource, sourceUserIds, sourceDataText, isSourceRecheck, MAX_SOURCE_CHARS } = require('./source-context');
-const { instructionText, usableQuery } = require('./content-policy');
+const { instructionText, withoutQuotes, usableQuery } = require('./content-policy');
 const { publicUrl, requiredDomainList } = require('../services/source-scope');
 const { ConversationHistory, threadOf, forwarded } = require('./conversation-state');
 const attachments = require('./attachment-context');
@@ -291,17 +291,70 @@ class ConversationFollowups {
       && file.messageId === last.attachment.messageId) ? source : null;
   }
 
-  selectFiles(token, msg, threadId, text, file, source, clarifying) {
+  selectFiles(token, msg, threadId, text, file, source, clarifying, offerPhoto = false) {
     const last = this.recentEntry(msg,threadId);
     const recent = last ? [last.attachment] : [];
     if (last?.prior?.expires > this.now()) recent.push(last.prior.attachment);
     if (file && token) this.recentFiles.delete(key(token,'file'));
-    const selected = attachments.select({ msg, text, file, recent, source, clarifying });
+
+    // A group member can grant access to one of their own pictures. A model
+    // can ask to inspect it but can never choose a file ID, user or topic.
+    let photoHint;
+    if (offerPhoto && token && !token.businessId && !msg.sender_chat && !file && !msg.quote
+      && ['group','supergroup'].includes(msg.chat.type) && text.trim() && !forwarded(msg)) {
+      if (!msg.reply_to_message && !source && recent.length === 1) {
+        photoHint = last.attachment;
+      } else if (source?.userId === token.userId && source.botMessageId === integerId(msg.reply_to_message?.message_id)) {
+        if (source.attachments?.length === 1 && source.attachments[0].owner === token.userId) {
+          photoHint = source.attachments[0];
+        } else if (source.offeredPhotoId) {
+          const earlier = this.recentFiles.get(key(token,'file'));
+          if (earlier?.attachment.messageId === source.offeredPhotoId) photoHint = earlier.attachment;
+        }
+      }
+    }
+    const selected = attachments.select({ msg, text, file, recent, source, clarifying, photoHint });
+    if (selected.optional) token.offeredPhotoId = selected.optional.messageId;
+    // If the author follows up on the same offered image, keep the question
+    // that led to this exchange. The correction alone may not name the subject.
+    if (source && photoHint && (selected.optional || selected.files?.[0] === photoHint)) {
+      token.photoQuestionId = source.photoQuestionId || source.sourceId;
+    }
     if (token && selected.files?.length) {
       token.attachments = selected.files;
       token.sourceUserIds = [...new Set([...token.sourceUserIds,...selected.files.map(f => f.owner).filter(Boolean)])];
     }
     return { selected, last };
+  }
+
+  claimPhoto(token, photo) {
+    this.prune();
+    if (!token || !this.pending.has(token) || token.cancelled || token.attachments
+      || token.offeredPhotoId !== photo.messageId || photo.owner !== token.userId
+      || this.recentFiles.get(key(token,'file'))?.attachment !== photo) return false;
+    delete token.offeredPhotoId;
+    token.attachments = [photo];
+    return true;
+  }
+
+  // A reply to a photo can be from a different participant. Recover only the
+  // public questions about that exact post, never unrelated conversation.
+  photoDiscussion(token, photo) {
+    this.prune();
+    if (!token || token.businessId || !photo || !attachments.photo(photo)) return;
+    const questions = [];
+    for (const entry of this.entries.values()) {
+      if (!sameRoom(token,entry) || entry.botId !== token.botId || entry.order >= token.order) continue;
+      if (entry.userId !== photo.owner && entry.userId !== token.userId) continue;
+      const opened = entry.attachments?.length === 1 && entry.attachments[0].owner === photo.owner
+        && entry.attachments[0].messageId === photo.messageId && entry.attachments[0].id === photo.id;
+      // A single unused offer is not evidence that a question concerned the
+      // image. A reply chain from the image author may supply missing context.
+      const continued = entry.userId === photo.owner && entry.photoQuestionId && entry.offeredPhotoId === photo.messageId;
+      if (opened || continued) questions.push(entry);
+    }
+    return new Set(questions.sort((a,b) => a.order - b.order).slice(-3)
+      .flatMap(entry => [entry.photoQuestionId,entry.sourceId]).filter(Boolean));
   }
 
   update(token, msg, text) {
@@ -341,4 +394,4 @@ class ConversationFollowups {
   }
 }
 
-module.exports = { ConversationFollowups, threadOf, forwarded, attachments, instructionText, sourceDataText };
+module.exports = { ConversationFollowups, threadOf, forwarded, attachments, instructionText, withoutQuotes, sourceDataText };

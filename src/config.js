@@ -121,5 +121,5 @@ module.exports = {
   officeTextMaxChars: Math.floor(positiveNumber(process.env.OFFICE_TEXT_MAX_CHARS, 100000)),
   officeExpandedMaxBytes: Math.floor(positiveNumber(process.env.OFFICE_EXPANDED_MAX_MB, 32) * 1024 * 1024),
 
-  triggerRegex: /(?<![а-яёa-z])(сыч|sych)(?![а-яёa-z])/i,
+  triggerRegex: /(?<![\p{L}\p{M}\p{N}\p{Pc}])сыч(?![\p{L}\p{M}\p{N}\p{Pc}])/iu,
 };

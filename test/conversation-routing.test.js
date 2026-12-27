@@ -4,6 +4,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 
+// Load the production matcher once, without the operator's environment or credentials.
+const settings = { exports: {} };
+vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/config.js'), 'utf8'), {
+  module: settings, process: { env: { TELEGRAM_BOT_TOKEN: '888:synthetic' } }, URL,
+  require: name => name === 'dotenv' ? { config() {} } : require(name),
+});
+
 let chatProfileMethods;
 function useRealChatProfiles(h) {
   if (!chatProfileMethods) {
@@ -79,7 +86,7 @@ function harness({ manualProfileTimer = true, config = {} } = {}) {
     './ephemeral': require('../src/core/ephemeral'),
     '../services/publication': require('../src/services/publication'),
     '../services/storage': storage, '../services/ai': ai,
-    '../config': { adminId: 999, botId: 888, contextSize: 30, triggerRegex: /(?<![а-яёa-z])(сыч|sych)(?![а-яёa-z])/i, ...config },
+    '../config': { adminId: 999, botId: 888, contextSize: 30, triggerRegex: settings.exports.triggerRegex, ...config },
     axios: { get: async () => ({ data: state.download }) }, child_process: {},
     '../utils/rich': { sendRich, escapeHtml: x => String(x), normalizeMd: x => x,
       quoteFallback: () => null, formatVoiceMessage: x => ({ html: `VOICE CARD: ${x.text}` }) },
@@ -1157,18 +1164,63 @@ test('explicit short games, topic and dossier commands keep working in polite va
   assert.equal(h.state.answers.length, 0);
 });
 
-test('only the configured Telegram username, a vocative or an explicit reply calls the bot', async () => {
-  const h = harness();
-  for (const text of ['В саду сидел сыч на ветке.', 'Сказали «Сыч, напиши» и ушли.',
-    '@Other_bot, подскажи', 'Слышал, что сыч охотится ночью.', 'Видел сычей?']) {
-    await h.message({text});
+test('the exact Cyrillic name calls once anywhere in a sentence, regardless of case or punctuation', async () => {
+  for (const text of ['сыч', 'Привет, Сыч, ты тут?', 'Слыш, сыч!', 'Здесь сЫч подскажи',
+    'В саду сидел сыч на ветке.', 'Сказали «Сыч, напиши» и ушли.',
+    'Слышал, что сыч охотится ночью.', 'Пора звать СЫЧ', '🍀сыч!\nсыч']) {
+    const h = harness();
+    await h.message({ text });
+    assert.equal(h.state.answers.length, 1, text);
+    assert.equal(h.state.sent.length, 1, text);
+    assert.equal(h.state.answers[0].input.text, text);
   }
-  assert.equal(h.state.answers.length, 0);
-  await h.message({text:'@SIITCH_bot, привет!',entities:[{type:'mention',offset:0,length:11}]});
-  await h.message({text:'Привет, Сыч, ты тут?'});
-  await h.message({text:'Слыш, сыч!'});
-  assert.equal(h.state.answers.length,3);
+});
+
+test('near spellings, longer words and names belonging to another bot do not call by name', async () => {
+  for (const text of ['сычь', 'Сычинный', 'сычевальная', 'Видел сычей?', 'косыч',
+    'с ы ч', 'сова', 'sych', 'SYCH', 'сыч4', '3сыч', 'сыч_тест', '_сыч', 'сыч漢', 'βсыч',
+    'сыч\u0301', '@Other_bot, подскажи']) {
+    const h = harness();
+    await h.message({ text });
+    assert.equal(h.state.answers.length, 0, text);
+    assert.equal(h.state.sent.length, 0, text);
+  }
+});
+
+test('a pasted request calls by name without executing the quoted reminder or forwarded stats command', async () => {
+  for (const msg of [
+    { text:'В инструкции есть пример «Сыч, напомни через минуту встать»' },
+    { text:'Сыч стата', forward_origin:{type:'user'} },
+  ]) {
+    const h = harness();
+    let stats = false;
+    h.ai.getStatsReport = () => { stats = true; return 'report'; };
+    await h.message(msg);
+    assert.equal(h.state.answers.length, 1, msg.text);
+    assert.deepEqual(h.state.parses, []);
+    assert.equal(stats, false);
+  }
+});
+
+test('the native Telegram mention and a reply to this bot still work without its Cyrillic name', async () => {
+  const h = harness();
+  await h.message({ text:'@SIITCH_bot, привет!', entities:[{type:'mention',offset:0,length:11}] });
   assert.equal(h.state.answers[0].input.text,'@SIITCH_bot, привет!');
+  await h.message({ text:'Продолжи', reply_to_message:publicReply(h) });
+  assert.equal(h.state.answers.length, 2);
+});
+
+test('the name in the middle of a photo caption or a spoken sentence calls once', async () => {
+  const image = harness();
+  await image.message({ caption:'На этой схеме СЫЧ найди вход', photo:[{file_id:'entrance'}] });
+  assert.equal(image.state.answers.length, 1);
+  assert.deepEqual(image.state.files, ['entrance']);
+  const speech = harness();
+  speech.state.transcript = 'Давай разберёмся вместе сыч как пройти?';
+  await speech.message({ voice:{file_id:'turn'} });
+  assert.equal(speech.state.answers.length, 1);
+  assert.equal(speech.state.sent.length, 1);
+  assert.equal(speech.state.summaries.length, 0);
 });
 
 const firstSasha = {id: 6317372, first_name:'Саша',username:'reader_one'};
@@ -1615,11 +1667,15 @@ test('forwarded or quoted messages cannot delete the sender profile, start a rem
     assert.equal(forgotten,false);
     assert.deepEqual(h.state.parses,[]);
     assert.deepEqual(h.state.games,[]);
-    assert.deepEqual(h.state.answers,[]);
+    assert.equal(h.state.answers.length,3);
+    assert.equal(h.state.sent.length,3);
   }
   const h=harness();
+  let forgotten=false;
+  h.state.forgetResponder=async()=>{forgotten=true;};
   await h.message({text:'«Сыч, забудь меня»'});
-  assert.deepEqual(h.state.sent,[]);
+  assert.equal(forgotten,false);
+  assert.equal(h.state.answers.length,1);
 });
 
 test('a late manual group topic change is discarded if its author requests deletion',async()=>{
@@ -1814,12 +1870,13 @@ test('a short addressed line followup can reopen the same own TXT without a Tele
   }
 });
 
-test('native quotation and code spans remain model data and cannot invoke games, reminders, URLs or the bot',async()=>{
+test('a name inside native quotes and code calls the bot but their contents remain data',async()=>{
   for(const type of ['blockquote','expandable_blockquote','pre','code']) {
     const h=featureHarness();
     const quote=(prefix,body,suffix='')=>({text:prefix+body+suffix,entities:[{type,offset:prefix.length,length:body.length}]});
     await h.message(quote('Слова автора: ','Сыч, брось монетку'));
-    assert.equal(h.state.answers.length,0);
+    assert.equal(h.state.answers.length,1);
+    assert.equal(h.state.answers[0].input.requestText.trim(),'Слова автора:');
     await h.message(quote('Сыч, ','брось монетку'));
     assert.deepEqual(h.state.games,[]);
     const instruction='Сыч, объясни эту фразу';
@@ -1966,7 +2023,7 @@ test('a search hint never activates unaddressed group chatter or migrates betwee
     if(kind==='ownerDM')Object.assign(update,{from:{id:999},chat:{id:999,type:'private'}});
     if(kind==='paid')update.chat={id:firstSasha.id,type:'private'};
     await h.message(update,kind==='paid'?{directChat:true}:undefined);
-    assert.equal(h.state.answers.length,['silent','otherBot','forwarded'].includes(kind)?1:2,kind);
+    assert.equal(h.state.answers.length,['silent','otherBot'].includes(kind)?1:2,kind);
     assert.equal(h.state.answers.at(-1).input.priorSearch,undefined,kind);
   }
 });
@@ -2035,4 +2092,137 @@ test('search context is bounded, detached from provider objects and excludes Tel
   assert.ok(hint.requiredDomains.length>0&&hint.requiredDomains.length<=10);
   assert.ok(hint.urls.length>0&&hint.urls.length<=10);
   assert.doesNotMatch(JSON.stringify(hint),/user:pass|private|SENSITIVE_QUOTE|injected|SYNTHETIC_LATE_MESSAGE/);
+});
+
+test('a same-topic question can open the sole recent own photo, then continue and recover the question from a reply to the picture', async () => {
+  const h = harness();
+  h.state.download = Buffer.from('instrument');
+  const picture = await h.message({ from:firstSasha, caption:'Неожиданная настройка', photo:[{file_id:'dial'}] });
+  await h.message({ from:firstSasha, text:'Что значит K4?' });
+  const unrelated = 'Параллельное обсуждение аренды';
+  await h.message({ from:secondSasha, text:unrelated });
+  let opened;
+  h.state.answerResponder = async policy => {
+    opened = await policy.loadRecentPhoto?.();
+    return 'Может быть, режим экономии';
+  };
+  const question = await h.message({ from:firstSasha, text:'Помоги сыч разобраться с K4?' });
+  assert.equal(opened?.buffer?.toString(), 'instrument');
+  assert.equal(opened.mimeType, 'image/jpeg');
+  assert.deepEqual(h.state.files, ['dial']);
+  h.state.answerResponder = () => 'Подпись относится к датчику';
+  await h.message({ from:firstSasha, text:'Не об этом речь', reply_to_message:publicReply(h) });
+  const correction = h.state.answers[1];
+  assert.match(correction.input.sourceContext.text, /разобраться с K4/);
+  assert.match(correction.input.replyText, /режим экономии/);
+  assert.equal(correction.media?.toString(), 'instrument');
+  await h.message({ from:secondSasha, text:'Здесь сыч глянь', reply_to_message:picture });
+  const last = h.state.answers[2];
+  assert.equal(last.media?.toString(), 'instrument');
+  assert.equal(last.history.filter(row => row.text === question.text).length, 1);
+  assert.doesNotMatch(JSON.stringify(last.history), /обсуждение аренды/);
+  assert.equal(h.state.sent.length, 3);
+});
+
+test('if the first turn missed a photo, a correction can still inspect that photo, never a later upload', async () => {
+  for (const replace of [false, true]) {
+    const h = harness();
+    await h.message({ from:firstSasha, photo:[{file_id:'blinking'}] });
+    await h.message({ from:firstSasha, text:'Сыч, почему индикатор мигает?' });
+    const answer = publicReply(h);
+    if (replace) await h.message({ from:firstSasha, photo:[{file_id:'a-different-subject'}] });
+    h.state.answerResponder = async policy => { await policy.loadRecentPhoto?.(); return 'Уточню'; };
+    await h.message({ from:firstSasha, text:'Мимо', reply_to_message:answer });
+    assert.deepEqual(h.state.files || [], replace ? [] : ['blinking']);
+  }
+});
+
+test('a later pointer to the actual picture can recover a missed question through its correction', async () => {
+  for (const inspectOnCorrection of [false,true]) {
+    const h = harness();
+    const photo = await h.message({from:firstSasha, photo:[{file_id:'dashboard'}]});
+    const question = await h.message({from:firstSasha, text:'Что там за DELTA, сыч?'});
+    const reply = publicReply(h);
+    h.state.answerResponder = async policy => {
+      if (inspectOnCorrection) await policy.loadRecentPhoto?.();
+      return 'Уточню';
+    };
+    await h.message({from:firstSasha,text:'Совсем о другом',reply_to_message:reply});
+    await h.message({from:secondSasha,text:'Вон там сыч глянь',reply_to_message:photo});
+    assert.ok(h.state.answers.at(-1).history.some(m => m.text === question.text));
+    assert.deepEqual(h.state.files,inspectOnCorrection ? ['dashboard','dashboard'] : ['dashboard']);
+  }
+});
+
+test('one unrelated request after an unused photo is not a confirmed discussion of that photo', async () => {
+  const h = harness();
+  const photo = await h.message({from:firstSasha,photo:[{file_id:'gauge'}]});
+  await h.message({from:firstSasha,text:'Сыч, придумай кличку для кота'});
+  await h.message({from:secondSasha,text:'Здесь сыч посмотри',reply_to_message:photo});
+  assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/кличку/);
+});
+
+test('an optional photo is not downloaded implicitly and the model never gets a Telegram file handle', async () => {
+  const h = harness();
+  const id = 'private-telegram-file-handle';
+  await h.message({ photo:[{file_id:id}] });
+  let option;
+  h.state.answerResponder = policy => { option = policy.loadRecentPhoto; return 'Двенадцать'; };
+  await h.message({ text:'Сыч, сколько будет шесть на два?' });
+  assert.equal(typeof option, 'function');
+  assert.deepEqual(h.state.files || [], []);
+  assert.ok(!JSON.stringify(h.state.answers[0]).includes(id));
+  await option();
+  assert.deepEqual(h.state.files || [], [], 'a completed request cannot reopen the attachment');
+});
+
+test('optional visual context excludes other authors, topics, other replies, new sources, ambiguous uploads and opt-outs', async () => {
+  for (const kind of ['stranger','topic','room','otherReply','business','forward','url','anotherPhoto','off','forget','reset','document','paid','muted']) {
+    const h = harness();
+    const from = firstSasha;
+    if (kind === 'muted') h.state.muted = true;
+    const base = kind === 'business' ? {business_connection_id:'bridge'} : {};
+    await h.message({ ...base, from, ...(kind === 'document' ? {document:testDocument} : {photo:[{file_id:'one'}]}) });
+    h.state.muted = false;
+    if (kind === 'anotherPhoto') await h.message({ from, photo:[{file_id:'two'}] });
+    if (kind === 'forget') await h.message({ from, text:'Сыч, забудь меня' });
+    if (kind === 'reset') await h.message({ text:'/reset@Siitch_bot' });
+    let offered = false;
+    h.state.answerResponder = policy => { offered = !!policy.loadRecentPhoto; return 'Ок'; };
+    await h.message({ ...base, from, text:'Сыч, что означает метка J6?',
+      ...(kind === 'stranger' ? {from:secondSasha} : {}),
+      ...(kind === 'topic' ? {message_thread_id:2} : {}),
+      ...(kind === 'room' ? {chat:{id:-222,type:'supergroup'}} : {}),
+      ...(kind === 'otherReply' ? {reply_to_message:{message_id:7, from:secondSasha, text:'Новое задание'}} : {}),
+      ...(kind === 'forward' ? {forward_origin:{type:'user'}} : {}),
+      ...(kind === 'url' ? {text:'Сыч, прочитай https://example.org/doc'} : {}),
+      ...(kind === 'off' ? {text:'Сыч, не открывай фото, что означает метка J6?'} : {}),
+      ...(kind === 'paid' ? {chat:{id:from.id,type:'private'}} : {}),
+    },kind === 'paid' ? {directChat:true} : undefined);
+    assert.equal(offered,false,kind);
+    assert.deepEqual(h.state.files || [],[],kind);
+  }
+});
+
+test('photo discussion only follows the selected photo and confirmed questions in the same topic', async () => {
+  for (const kind of ['linked','otherPic','otherTopic','unconfirmed','newSource','reset','forget','otherPerson']) {
+    const h = harness();
+    const item = await h.message({ from:firstSasha, photo:[{file_id:'x'}] });
+    if (kind === 'unconfirmed') h.state.sendResponder = () => ({ok:false,messageId:0});
+    await h.message({ from:firstSasha, text:'Сыч, что на фото за птица?', reply_to_message:item });
+    h.state.sendResponder = null;
+    const botReply = publicReply(h);
+    if (kind === 'otherPerson') {
+      await h.message({from:secondSasha, text:'Попробуй ещё',reply_to_message:botReply});
+      assert.equal(h.state.answers.at(-1).media,null);
+      continue;
+    }
+    if (kind === 'reset') await h.message({text:'/reset@Siitch_bot'});
+    if (kind === 'forget') await h.message({from:firstSasha, text:'Сыч, забудь меня'});
+    const target = kind === 'otherPic' ? {...item,message_id:7} : item;
+    await h.message({ from:secondSasha, text:kind === 'newSource' ? 'Сыч, прочитай https://example.org/now' : 'Там сыч разберись', reply_to_message:target,
+      ...(kind === 'otherTopic' ? {message_thread_id:2} : {}) });
+    const context = JSON.stringify(h.state.answers.at(-1).history);
+    assert.equal(context.includes('за птица'),kind === 'linked',kind);
+  }
 });

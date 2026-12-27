@@ -42,9 +42,12 @@ function hasSourceConstraint(message) {
 
 // Only the present instruction can opt into a public lookup. Discard quoted
 // speech, code, Telegram quotations and the contents of URLs before matching.
+function withoutQuotes(text) {
+  return text.replace(/^[ \t]*>.*$/gm, ' ').replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"|'[^'\n]*'/g, ' ');
+}
+
 function requestText(message) {
-  return typeof message !== 'string' ? '' : message.slice(0, 8000).toLowerCase()
-    .replace(/^\s*>.*$/gm, ' ').replace(/\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"|'[^'\n]*'/g, ' ')
+  return typeof message !== 'string' ? '' : withoutQuotes(message.slice(0, 8000).toLowerCase())
     .replace(/https?:\/\/([^/?#\s]+)[^\s]*/g, '$1').replace(/\s+/g, ' ').trim();
 }
 
@@ -238,6 +241,7 @@ module.exports = {
   isHighStakes,
   webDirective,
   instructionText,
+  withoutQuotes,
   sourceReadForbidden,
   changingFact,
   usableQuery,
