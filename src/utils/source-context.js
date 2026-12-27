@@ -1,4 +1,4 @@
-const { instructionText } = require('./content-policy');
+const { instructionText, withoutQuotes } = require('./content-policy');
 const MAX_SOURCE_CHARS = 8000;
 const MAX_SOURCE_URLS = 32;
 const MAX_REPLY_DEPTH = 4;
@@ -27,14 +27,14 @@ function publicChain(message, botId) {
 // Retain the quoted words as data without turning any quoted URL into a target.
 function sourceDataText(message) {
   const raw = String(message?.text || message?.caption || '');
-  const masked = instructionText(message);
+  const masked = withoutQuotes(instructionText(message));
   if (raw === masked) return raw;
   return raw.replace(/https?:\/\/[^\s<>"']+/gi, (url,offset) =>
     masked.startsWith(url,offset) ? url : '[ссылка внутри цитаты]');
 }
 
 function collectUrls(message, append) {
-  const text = instructionText(message).slice(0, MAX_SCAN_CHARS);
+  const text = withoutQuotes(instructionText(message).slice(0, MAX_SCAN_CHARS));
   for (const match of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
     let url = match[0].replace(/[.,;!]+$/, '');
     const pairs = { ')': '(', ']': '[', '}': '{' };

@@ -73,11 +73,7 @@ function select({ msg, text, file, recent, source, clarifying, photoHint }) {
   const continued = clarifying || referencesFile(text) || fileFollowup(text)
     || /строк|столбц|страниц|лист[аеу]|таблиц|кадр|слайд|что (?:было|написано|говорит)|(?:^|\s)а (?:в |во |на )?(?:перв|втор|трет|последн)|перепроверь/iu.test(text);
   if (ownFiles.length && continued) return { files:ownFiles };
-  // An exact reply to the bot about this sender's already opened image stays
-  // on the same image, even for a short correction with no file vocabulary.
-  if (viaBot && ownFiles.length === 1 && ownFiles[0] === photoHint && photo(photoHint)) {
-    return { files:ownFiles };
-  }
+  if (photoHint && photo(photoHint) && referencesFile(text)) return { files:[photoHint] };
   if (!msg.reply_to_message && recent.length && referencesFile(text)) return { files:recent.slice(0,1) };
   if (/(?:мой |присланный |этот )?(?:файл|документ|фото|видео|скрин) (?:выше|который я)|в (?:мо[её]м|этом) файле/iu.test(text)) {
     return { error:RESEND };

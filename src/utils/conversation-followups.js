@@ -327,13 +327,14 @@ class ConversationFollowups {
     return { selected, last };
   }
 
-  claimPhoto(token, photo) {
+  claimPhoto(token, photo, source) {
     this.prune();
     if (!token || !this.pending.has(token) || token.cancelled || token.attachments
-      || token.offeredPhotoId !== photo.messageId || photo.owner !== token.userId
-      || this.recentFiles.get(key(token,'file'))?.attachment !== photo) return false;
+      || token.offeredPhotoId !== photo.messageId || photo.owner !== token.userId) return false;
+    const confirmed = source?.userId === token.userId && sameRoom(token,source)
+      && this.entries.get(key(token,source.sourceId)) === source && source.attachments?.includes(photo);
+    if (!confirmed && this.recentFiles.get(key(token,'file'))?.attachment !== photo) return false;
     delete token.offeredPhotoId;
-    token.attachments = [photo];
     return true;
   }
 
@@ -345,13 +346,13 @@ class ConversationFollowups {
     const questions = [];
     for (const entry of this.entries.values()) {
       if (!sameRoom(token,entry) || entry.botId !== token.botId || entry.order >= token.order) continue;
-      if (entry.userId !== photo.owner && entry.userId !== token.userId) continue;
       const opened = entry.attachments?.length === 1 && entry.attachments[0].owner === photo.owner
         && entry.attachments[0].messageId === photo.messageId && entry.attachments[0].id === photo.id;
-      // A single unused offer is not evidence that a question concerned the
-      // image. A reply chain from the image author may supply missing context.
-      const continued = entry.userId === photo.owner && entry.photoQuestionId && entry.offeredPhotoId === photo.messageId;
-      if (opened || continued) questions.push(entry);
+      // An unused offer alone says nothing about the topic. A repeated public
+      // question or a request for clarification can be a clue, never evidence.
+      const pendingQuestion = entry.userId === photo.owner && entry.offeredPhotoId === photo.messageId
+        && (entry.repeatedAfterPhoto || (entry.photoQuestionId && entry.question));
+      if (opened || pendingQuestion) questions.push(entry);
     }
     return new Set(questions.sort((a,b) => a.order - b.order).slice(-3)
       .flatMap(entry => [entry.photoQuestionId,entry.sourceId]).filter(Boolean));

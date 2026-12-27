@@ -772,8 +772,8 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   let extractedText = externalContext || "";
   const asOf = this.getCurrentTime();
   const { requestText, embeddedText, promptRequest } = messageParts(currentMessage);
-  const directive = webDirective(requestText);
-  const links = sourceReadForbidden(requestText) ? [] :
+  const directive = currentMessage.quotedCall ? 'forbidden' : webDirective(requestText);
+  const links = currentMessage.quotedCall || sourceReadForbidden(requestText) ? [] :
       requestedUrls({ ...currentMessage, text: requestText }).filter(url => !/\.(jpg|jpeg|png|webp|gif|bmp)(\?|$)/i.test(url));
   const targets = links.length ? exactPostUrls(requestText, links) : [];
   const needsPost = targets.length > 0 && !imageBuffer && !extractedText &&
@@ -843,7 +843,9 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
     try {
       searchDecision = await decide(offerPhoto, 20000);
       if (searchDecision.action === 'inspect' && offerPhoto) {
-        const opened = await responsePolicy.loadRecentPhoto();
+        const left = 20000 - (Date.now() - started);
+        if (left <= 0) return clarify('Не успел рассмотреть фото. Какую часть нужно разобрать?');
+        const opened = await withTimeout(responsePolicy.loadRecentPhoto(), left, 'Осмотр фото');
         if (!opened?.buffer) return clarify(opened?.error || 'Этот снимок уже недоступен. Ответишь на нужное фото?');
         imageBuffer = opened.buffer;
         mimeType = opened.mimeType;
@@ -853,12 +855,14 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
       }
       if (searchDecision.action === 'inspect') return clarify('Какую строку или фрагмент на фото ты имеешь в виду?');
     } catch {
+      if (searchDecision?.action === 'inspect') {
+        return clarify('Не смог рассмотреть фото. Пришлёшь нужную строку или фрагмент покрупнее?');
+      }
       if (directive === 'requested') searchDecision = { action: 'query' };
-    else if (directive === 'forbidden') {
+      else if (directive === 'forbidden') {
         responsePolicy.onRoute?.('unavailable');
         return 'Не смог разобрать запрос. В интернет не ходил.';
-    }
-      else console.warn('[GROUP PLAN] fallback=classic');
+      } else console.warn('[GROUP PLAN] fallback=classic');
     }
     const repair = searchDecision?.action === 'query';
     if (repair) {

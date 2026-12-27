@@ -462,7 +462,10 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     const priorSearch = canShareSearch && (addressed || (ownerChat && !namedBot)) && (!parent || msg.reply_to_message)
       ? conversationFollowups.priorSearch(msg,threadId,{botId:config.botId,ownerChat}) : undefined;
     let isDirectlyCalled = Boolean(directChat || addressed || clarifying || (ownerChat && priorSearch));
-    const followupToken = conversationFollowups.begin(msg, threadId, {
+    // Do not turn a forwarded post into an instruction or a saved URL list.
+    const sourceMessage = forwarded(msg) && hasTriggerWord
+      ? { ...msg, text:'', caption:'', entities:[], caption_entities:[] } : msg;
+    const followupToken = conversationFollowups.begin(sourceMessage, threadId, {
       botId:config.botId, inherited:sourceFollowup, priorSearch, replaceSearch:canShareSearch && (isDirectlyCalled || Boolean(command)),
     });
     const isStaleProfileReply = () => revisionsChanged() || Boolean(followupToken?.cancelled);
@@ -653,7 +656,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 }
 
   
-    if (voiceText) conversationFollowups.update(followupToken, { ...msg, entities:undefined, caption_entities:undefined }, requestText);
+    const actionText = forwarded(msg) ? '' : withoutQuotes(requestText).trim();
+    if (voiceText) conversationFollowups.update(followupToken, { ...msg, entities:undefined, caption_entities:undefined }, actionText);
     if (!text && !msg.photo && !msg.sticker && !msg.voice && !msg.audio && !msg.document && !msg.video) return;
 
   if (msg.chat.type === 'private' && !isBusinessMessage) {
@@ -840,7 +844,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
   // === НАПОМИНАЛКИ ===
   const pendingReminder = isReplyToBot ? pendingReminders.get(msg, threadId) : null;
-  if (!directChat && !copied && requestText && isDirectlyCalled && (pendingReminder || /напомни|напоминай/.test(cleanText))) {
+  if (!directChat && !copied && actionText && isDirectlyCalled && (pendingReminder || /напомни|напоминай/iu.test(actionText))) {
     // Consume before awaiting so concurrent replies cannot complete the same request twice.
     if (pendingReminder) pendingReminders.clear(msg, threadId);
     const request = pendingReminder ? {
@@ -1002,8 +1006,11 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     startTyping();
 
     const { selected, last } = directChat ? { selected:{} }
-      : conversationFollowups.selectFiles(followupToken,msg,threadId,requestText,file,sourceFollowup,clarifying,
+      : conversationFollowups.selectFiles(followupToken,msg,threadId,actionText,file,sourceFollowup,clarifying,
           !copied && !command && (!parent || Boolean(msg.reply_to_message)));
+    if (selected.optional && !msg.reply_to_message) {
+      followupToken.repeatedAfterPhoto = history.repeatedAfterPhoto(room,currentMsgEntry,selected.optional,config.triggerRegex);
+    }
     const loadMedia = selection => attachments.load(selection,{
       bot, axios, ai, config, downloadVoice, current:currentTurn,
       transcript: source => room.entries.find(entry =>
@@ -1066,8 +1073,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
     try {
       aiResponse = await ai.getResponse(
         visibleHistory,
-        { sender: currentMsgEntry.name, text, requestText: copied && !directChat
-            ? (forwarded(msg) ? '' : withoutQuotes(requestText).trim()) : requestText,
+        { sender: currentMsgEntry.name, text, requestText: copied && !directChat ? actionText : requestText,
+          ...(copied && !directChat ? { quotedCall:true } : {}),
           replyText, replyMeta, sourceContext: followupToken?.turnContext,
           ...(priorSearch ? { priorSearch } : {}) },
         imageBuffer,
@@ -1084,9 +1091,11 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
           onRoute: route => { deliveryRoute = route; },
           onUsage: value => { usage = value; },
           ...(selected.optional ? { loadRecentPhoto: async () => {
-            if (!currentTurn() || !conversationFollowups.claimPhoto(followupToken,selected.optional)) return null;
+            if (!currentTurn() || !conversationFollowups.claimPhoto(followupToken,selected.optional,sourceFollowup)) return null;
             const opened = await loadMedia({files:[selected.optional]});
-            return currentTurn() ? opened : null;
+            if (!currentTurn()) return null;
+            if (opened.buffer) followupToken.attachments = [selected.optional];
+            return opened;
           } } : {}),
           ...(canShareSearch ? { onSearchContext: value => { search = value; } } : {}),
         }

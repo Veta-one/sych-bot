@@ -84,6 +84,15 @@ class ConversationHistory {
     return entry;
   }
 
+  // People sometimes ask the room first and then repeat their question by
+  // name. Only an adjacent repeat by the photo sender can bridge a missed photo.
+  repeatedAfterPhoto(room, current, photo, name) {
+    const prior = room.entries.findLast(e => e.userId === current.userId && e.sequence < current.sequence);
+    if (!prior || Number(prior.messageId) <= Number(photo.messageId) || !prior.text.trim()) return false;
+    const words = text => text.toLowerCase().replace(name,' ').replace(/[\p{P}\s]+/gu,' ').trim();
+    return Boolean(words(prior.text)) && words(prior.text) === words(current.text);
+  }
+
   // Explicit posts take precedence over a participant's unrelated earlier
   // requests. Own-question continuations still need the corresponding answer.
   context(room, { current, msg, source, token, focusPost = false, photoQuestions } = {}) {

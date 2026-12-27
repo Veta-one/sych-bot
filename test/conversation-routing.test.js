@@ -2094,6 +2094,140 @@ test('search context is bounded, detached from provider objects and excludes Tel
   assert.doesNotMatch(JSON.stringify(hint),/user:pass|private|SENSITIVE_QUOTE|injected|SYNTHETIC_LATE_MESSAGE/);
 });
 
+test('manual quotations and forwards can call but cannot reopen a file, bind a link or schedule a reminder', async () => {
+  for (const msg of [
+    {text:'Записано «Сыч, посмотри на моё фото выше»'},
+    {text:'Сыч, вот пример «Сыч, посмотри на мой скрин выше»'},
+    {text:'Сыч, объясни фразу «напомни завтра обо всём»'},
+    {text:'Сыч, открой https://example.org/forwarded',forward_origin:{type:'user'}},
+    {text:'Пример «Сыч, открой https://example.org/example »'},
+    {text:'Сыч, переведи «Открой https://example.org/sample »'},
+  ]) {
+    const h = harness();
+    await h.message({photo:[{file_id:'before-quote'}]});
+    await h.message(msg);
+    assert.equal(h.state.answers.length,1,msg.text);
+    assert.equal(h.state.answers[0].input.text,msg.text);
+    assert.deepEqual(h.state.files || [],[],msg.text);
+    assert.equal(h.state.parses.length,0,msg.text);
+    assert.equal(h.state.answers[0].input.sourceContext?.urls?.length || 0,0,msg.text);
+  }
+});
+
+test('the sender can still set a reminder whose actual subject is in quotes', async () => {
+  const h = harness();
+  await h.message({text:'Сыч, напомни завтра почитать «Войну и мир»'});
+  assert.equal(h.state.parses.length,1);
+  assert.match(JSON.stringify(h.state.parses),/Войну и мир/);
+});
+
+test('a direct request for a previously offered picture opens it immediately even in a reply to the bot', async () => {
+  const h = harness();
+  await h.message({from:firstSasha,photo:[{file_id:'available'}]});
+  await h.message({from:firstSasha,text:'Сыч, а почему такое число?'});
+  await h.message({from:firstSasha,text:'Посмотри мой скрин выше',reply_to_message:publicReply(h)});
+  assert.equal(h.state.answers.length,2);
+  assert.ok(h.state.answers[1].media);
+  assert.deepEqual(h.state.files,['available']);
+});
+
+test('an explicit reply retains a confirmed question about the photo from a third member, unless they forget', async () => {
+  for (const forget of [false,true]) {
+    const h=harness();
+    const photo=await h.message({from:firstSasha,photo:[{file_id:'map'}]});
+    const q=await h.message({from:secondSasha,text:'Сыч, как попасть в зал?',reply_to_message:photo});
+    if (forget) await h.message({from:secondSasha,text:'Сыч, забудь меня'});
+    await h.message({text:'А тут сыч глянь',reply_to_message:photo});
+    assert.equal(h.state.answers.at(-1).history.some(m=>m.text===q.text),!forget);
+  }
+});
+
+test('an unrelated reply or courtesy exchange does not open a picture or create a photo discussion', async () => {
+  for (const seen of [false,true]) {
+    const h = harness();
+    const photo=await h.message({from:firstSasha,photo:[{file_id:'dormant'}]});
+    await h.message({from:firstSasha,text:seen?'Сыч, что на фото?':'Сыч, предложи кличку для кота'});
+    const response=publicReply(h);
+    h.state.files=[];
+    await h.message({from:firstSasha,text:seen?'Сменим тему, предложи кличку для кота':'Спасибо за кличку',reply_to_message:response});
+    assert.deepEqual(h.state.files,[]);
+    await h.message({from:secondSasha,text:'Вот здесь сыч посмотри',reply_to_message:photo});
+    assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/кличку/);
+  }
+});
+
+test('an image that failed to load is not bound to the delivered answer', async () => {
+  const h = harness();
+  h.state.download=Buffer.alloc(0);
+  await h.message({from:firstSasha,photo:[{file_id:'missing-pixels'}]});
+  h.state.answerResponder = async policy => {
+    const opened=await policy.loadRecentPhoto();
+    assert.ok(opened?.error);
+    return 'Не загрузилось';
+  };
+  await h.message({from:firstSasha,text:'Что значит значок сыч?'});
+  const reply=publicReply(h);
+  h.state.answerResponder=()=> 'Что уточнить?';
+  await h.message({from:firstSasha,text:'Продолжим про другое',reply_to_message:reply});
+  assert.deepEqual(h.state.files,['missing-pixels']);
+  await h.message({from:secondSasha,text:'Сыч, а тут?',reply_to_message:{message_id:101,from:firstSasha,photo:[{file_id:'missing-pixels'}]}});
+  assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/значит значок/);
+});
+
+test('a repeated public question directly after a photo survives two missed chances to inspect', async () => {
+  const h = harness();
+  const photo=await h.message({from:firstSasha,photo:[{file_id:'readout'}]});
+  const first=await h.message({from:firstSasha,text:'Что значит VREF?'});
+  const direct=await h.message({from:firstSasha,text:'Сыч, '+first.text});
+  await h.message({from:firstSasha,text:'Нет, мимо',reply_to_message:publicReply(h)});
+  await h.message({from:secondSasha,text:'Глянь сыч сюда',reply_to_message:photo});
+  assert.ok(h.state.answers.at(-1).history.some(m=>m.text===direct.text));
+  assert.deepEqual(h.state.files,['readout']);
+});
+
+test('a late optional photo request cannot read a different upload or continue after cancellation', async () => {
+  for (const kind of ['replaced','reset','deleted','muted']) {
+    const h = harness();
+    const started = deferred(), release = deferred();
+    await h.message({from:firstSasha,photo:[{file_id:'still'}]});
+    let obtained;
+    h.state.answerResponder = async policy => {
+      started.resolve();
+      await release.promise;
+      obtained = await policy.loadRecentPhoto();
+      return 'Ответ по старому снимку';
+    };
+    const pending = h.message({from:firstSasha,text:'Сыч, а где метка?'});
+    await started.promise;
+    if (kind === 'replaced') await h.message({from:firstSasha,photo:[{file_id:'new'}]});
+    if (kind === 'reset') await h.message({text:'/reset@Siitch_bot'});
+    if (kind === 'deleted') await h.message({from:firstSasha,text:'Сыч, забудь меня'});
+    if (kind === 'muted') h.state.muted = true;
+    release.resolve();
+    await pending;
+    assert.equal(obtained,null,kind);
+    assert.deepEqual(h.state.files || [],[],kind);
+    if (kind !== 'replaced') assert.doesNotMatch(JSON.stringify(h.state.sent),/старому снимку/);
+  }
+});
+
+test('a copied call cannot bind the URL for the next turn, while a separately provided link remains usable', async () => {
+  for (const forwarded of [true,false]) {
+    const h = harness();
+    const text = 'Сыч, открой https://example.org/copy';
+    await h.message(forwarded ? { text, forward_origin:{type:'user'} } : { text:'В письме «'+text+'»' });
+    assert.equal(h.state.answers[0].input.quotedCall,true);
+    await h.message({text:'А дальше?',reply_to_message:publicReply(h)});
+    const source = h.state.answers[1].input.sourceContext;
+    assert.equal(source?.urls?.length||0,0);
+    assert.doesNotMatch(source?.text||'',/example\.org/);
+  }
+  const h = harness();
+  const part = 'Сыч, объясни «значение». Вот отдельный материал';
+  await h.message({text:part,entities:[{type:'text_link',offset:part.indexOf('материал'),length:8,url:'https://example.org/actual'}]});
+  assert.equal(h.state.answers[0].input.sourceContext.urls[0],'https://example.org/actual');
+});
+
 test('a same-topic question can open the sole recent own photo, then continue and recover the question from a reply to the picture', async () => {
   const h = harness();
   h.state.download = Buffer.from('instrument');
@@ -2110,12 +2244,16 @@ test('a same-topic question can open the sole recent own photo, then continue an
   assert.equal(opened?.buffer?.toString(), 'instrument');
   assert.equal(opened.mimeType, 'image/jpeg');
   assert.deepEqual(h.state.files, ['dial']);
-  h.state.answerResponder = () => 'Подпись относится к датчику';
+  let corrected;
+  h.state.answerResponder = async policy => {
+    corrected = await policy.loadRecentPhoto?.();
+    return 'Подпись относится к датчику';
+  };
   await h.message({ from:firstSasha, text:'Не об этом речь', reply_to_message:publicReply(h) });
   const correction = h.state.answers[1];
   assert.match(correction.input.sourceContext.text, /разобраться с K4/);
   assert.match(correction.input.replyText, /режим экономии/);
-  assert.equal(correction.media?.toString(), 'instrument');
+  assert.equal(corrected?.buffer?.toString(), 'instrument');
   await h.message({ from:secondSasha, text:'Здесь сыч глянь', reply_to_message:picture });
   const last = h.state.answers[2];
   assert.equal(last.media?.toString(), 'instrument');
@@ -2145,6 +2283,7 @@ test('a later pointer to the actual picture can recover a missed question throug
     const reply = publicReply(h);
     h.state.answerResponder = async policy => {
       if (inspectOnCorrection) await policy.loadRecentPhoto?.();
+      else policy.onClarification('О какой метке речь?');
       return 'Уточню';
     };
     await h.message({from:firstSasha,text:'Совсем о другом',reply_to_message:reply});

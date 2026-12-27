@@ -1071,6 +1071,36 @@ function groupScenario(...responses) {
   return { ...h, stats, ask };
 }
 
+test('a failed photo read or visual decision stops before a third, unaccounted model call', async () => {
+  for (const failedRead of [false,true]) {
+    const { ask, calls, stats } = groupScenario({action:'inspect'},new Error('Unavailable'),'unplanned');
+    let route,usage;
+    const result = await ask('Сыч, как понимать этот знак?', {}, {
+      onRoute: value => { route = value; }, onUsage: value => { usage = value; },
+      loadRecentPhoto:async () => {
+        if (failedRead) throw new Error('test');
+        return {buffer:Buffer.from('data'),mimeType:'image/jpeg'};
+      },
+    });
+    assert.equal(calls.length, failedRead ? 1 : 2);
+    assert.equal(calls.length,usage.attempts);
+    assert.equal(stats.plans+stats.searches.length+stats.reads.length,0);
+    assert.notEqual(route,'inspect');
+    assert.match(result,/фото|сним|фрагмент|строк/iu);
+  }
+});
+
+test('a quote-only call is local even when a plan suggests searching or opening a page', async () => {
+  for (const action of ['search','read']) {
+    const { ask, calls, stats } = groupScenario({action,query:'public demo',web:'requested'});
+    await ask('Сыч, посмотри на сайте https://example.org/forward',{
+      requestText:'',quotedCall:true,sourceContext:{text:'',urls:['https://example.org/forward']},
+    });
+    assert.equal(calls.length,1);
+    assert.equal(stats.reads.length+stats.searches.length+stats.plans,0);
+  }
+});
+
 test('only an explicit model request opens a recent picture and the next decision sees its pixels', async () => {
   const img = Buffer.from('image-data-here');
   const { ask, calls, stats } = groupScenario({ action:'inspect' },
