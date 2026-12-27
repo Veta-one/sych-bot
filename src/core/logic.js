@@ -126,8 +126,9 @@ function getSychErrorReply(errText) {
 // A name anywhere in the visible message calls us. That does not give a
 // quoted or forwarded command permission to change state on the sender's behalf.
 function copiedOpening(msg, request) {
-  return forwarded(msg) || /^\s*[«“„"'\x60>]/u.test(request)
-    || (config.triggerRegex.test(msg.text || msg.caption || '') && !config.triggerRegex.test(withoutQuotes(request)));
+  const outside = withoutQuotes(request);
+  return forwarded(msg) || /^\s*[«“„"'\x60>]/u.test(outside)
+    || (config.triggerRegex.test(msg.text || msg.caption || '') && !config.triggerRegex.test(outside));
 }
 
 function ownerQuestion(text) {
@@ -463,7 +464,7 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
       ? conversationFollowups.priorSearch(msg,threadId,{botId:config.botId,ownerChat}) : undefined;
     let isDirectlyCalled = Boolean(directChat || addressed || clarifying || (ownerChat && priorSearch));
     // Do not turn a forwarded post into an instruction or a saved URL list.
-    const sourceMessage = forwarded(msg) && hasTriggerWord
+    const sourceMessage = forwarded(msg)
       ? { ...msg, text:'', caption:'', entities:[], caption_entities:[] } : msg;
     const followupToken = conversationFollowups.begin(sourceMessage, threadId, {
       botId:config.botId, inherited:sourceFollowup, priorSearch, replaceSearch:canShareSearch && (isDirectlyCalled || Boolean(command)),
@@ -657,7 +658,8 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
 
   
     const actionText = forwarded(msg) ? '' : withoutQuotes(requestText).trim();
-    if (voiceText) conversationFollowups.update(followupToken, { ...msg, entities:undefined, caption_entities:undefined }, actionText);
+    if (voiceText) conversationFollowups.update(followupToken,
+      { ...msg, caption:'', entities:undefined, caption_entities:undefined }, actionText);
     if (!text && !msg.photo && !msg.sticker && !msg.voice && !msg.audio && !msg.document && !msg.video) return;
 
   if (msg.chat.type === 'private' && !isBusinessMessage) {
@@ -1094,8 +1096,12 @@ async function processMessage(bot, msg, { directChat = false } = {}) {
             if (!currentTurn() || !conversationFollowups.claimPhoto(followupToken,selected.optional,sourceFollowup)) return null;
             const opened = await loadMedia({files:[selected.optional]});
             if (!currentTurn()) return null;
-            if (opened.buffer) followupToken.attachments = [selected.optional];
-            return opened;
+            if (!opened.buffer) return opened;
+            // A download can finish after the caller has timed out. Only the
+            // decision that actually consumed the image can bind it to a reply.
+            return { ...opened, confirm: () => {
+              if (currentTurn()) followupToken.attachments = [selected.optional];
+            } };
           } } : {}),
           ...(canShareSearch ? { onSearchContext: value => { search = value; } } : {}),
         }

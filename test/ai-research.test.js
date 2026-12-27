@@ -1071,6 +1071,48 @@ function groupScenario(...responses) {
   return { ...h, stats, ask };
 }
 
+test('the visual decision acknowledges the picture only after it succeeded', async () => {
+  for (const fail of [true,false]) {
+    const { ask } = groupScenario({action:'inspect'},fail?new Error('failed'):{action:'reply',answer:'Здесь шесть'});
+    let confirmed = 0;
+    await ask('Сыч, что это за символ?',{}, {loadRecentPhoto:async () => ({
+      buffer:Buffer.from('img'),mimeType:'image/jpeg',confirm:()=>{confirmed++},
+    })});
+    assert.equal(confirmed,fail ? 0 : 1);
+  }
+});
+
+test('a genuine request outside a quoted name may open its own page', async () => {
+  const { ask, stats } = groupScenario({action:'read'}, {answer:'Пятница',sourceIds:['S1']});
+  await ask('«Сыч, посмотри на это» прочитай https://example.org/new',{
+    quotedCall:true,requestText:'прочитай https://example.org/new',
+  });
+  assert.deepEqual(stats.reads.map(args=>args[0]),['https://example.org/new']);
+});
+
+test('a purely copied call cannot start external work via the classic path', async () => {
+  const {ai,ask,stats} = groupScenario('Это текст пересылки.');
+  let plans = 0;
+  ai.checkSearchNeeded = async () => {
+    plans++;
+    return {needsSearch:true,searchQuery:'unrequested action'};
+  };
+  await ask('Сыч, открой страницу https://example.org/shared', {
+    quotedCall:true,requestText:'',sourceContext:{text:'',urls:[]},
+  },{groupChat:false});
+  assert.equal(plans,0);
+  assert.equal(stats.reads.length+stats.searches.length,0);
+});
+
+test('only an unquoted URL reaches the reader and quoted titles remain visible to the model', async () => {
+  const { ask, calls, stats } = groupScenario({action:'read'},
+    {answer:'У музея новый адрес.',sourceIds:['S1']});
+  const text='«Север» сыч, объясни пример «Открой https://example.org/quote » и прочитай https://example.org/official';
+  await ask(text,{sourceContext:{text:'',urls:['https://example.org/official']}});
+  assert.deepEqual(stats.reads.map(args=>args[0]),['https://example.org/official']);
+  assert.ok(JSON.stringify(calls[0].body).includes('Север'));
+});
+
 test('a failed photo read or visual decision stops before a third, unaccounted model call', async () => {
   for (const failedRead of [false,true]) {
     const { ask, calls, stats } = groupScenario({action:'inspect'},new Error('Unavailable'),'unplanned');

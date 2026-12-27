@@ -2094,6 +2094,32 @@ test('search context is bounded, detached from provider objects and excludes Tel
   assert.doesNotMatch(JSON.stringify(hint),/user:pass|private|SENSITIVE_QUOTE|injected|SYNTHETIC_LATE_MESSAGE/);
 });
 
+test('a forwarded audio caption is not a source even if the spoken words call the bot later', async () => {
+  const h = harness();
+  h.state.transcript = 'Ну что сыч посмотри на это';
+  await h.message({voice:{file_id:'speech'},forward_origin:{type:'user'},caption:'Проверь https://example.org/shared'});
+  assert.equal(h.state.answers[0].input.quotedCall,true);
+  assert.equal(h.state.answers[0].input.sourceContext.urls.length,0);
+  await h.message({text:'А дальше?',reply_to_message:publicReply(h)});
+  assert.equal(h.state.answers[1].input.sourceContext.urls.length,0);
+});
+
+test('a real call after a quoted title can use the web or an explicit local photo', async () => {
+  for (const title of ['«Север»','„Север“','“Север”','"Север"']) {
+    const h = harness();
+    await h.message({text:title+' тут сыч поищи на Reddit отзывы о фильме'});
+    assert.equal(h.state.answers.length,1);
+    const input = h.state.answers[0].input;
+    assert.notEqual(input.quotedCall,true,title);
+    assert.ok(input.text.includes('Север'));
+    assert.equal(require('../src/utils/content-policy').webDirective(input.requestText),'requested');
+  }
+  const h = harness();
+  await h.message({photo:[{file_id:'museum'}]});
+  await h.message({text:'«Палаты» сыч, посмотри на скрин выше'});
+  assert.deepEqual(h.state.files,['museum']);
+});
+
 test('manual quotations and forwards can call but cannot reopen a file, bind a link or schedule a reminder', async () => {
   for (const msg of [
     {text:'Записано «Сыч, посмотри на моё фото выше»'},
@@ -2154,6 +2180,29 @@ test('an unrelated reply or courtesy exchange does not open a picture or create 
     await h.message({from:secondSasha,text:'Вот здесь сыч посмотри',reply_to_message:photo});
     assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/кличку/);
   }
+});
+
+test('a late photo read that the model never used cannot become a confirmed photo question', async () => {
+  const h = harness();
+  const photo = await h.message({from:firstSasha, photo:[{file_id:'too-late'}]});
+  const ready = deferred(),release = deferred();
+  let download;
+  h.bot.getFileLink = async () => { await release.promise; return 'mock://late'; };
+  h.state.answerResponder = policy => {
+    download = policy.loadRecentPhoto();
+    return 'Не успел посмотреть фото';
+  };
+  h.state.sendResponder = async () => {
+    ready.resolve();
+    await download;
+  };
+  const inflight=h.message({from:firstSasha,text:'Сыч, о чём говорит индикатор?'});
+  await ready.promise;
+  release.resolve();
+  await inflight;
+  h.state.answerResponder = h.state.sendResponder = null;
+  await h.message({from:secondSasha,text:'Тут сыч глянь',reply_to_message:photo});
+  assert.doesNotMatch(JSON.stringify(h.state.answers.at(-1).history),/индикатор/);
 });
 
 test('an image that failed to load is not bound to the delivered answer', async () => {
@@ -2238,6 +2287,7 @@ test('a same-topic question can open the sole recent own photo, then continue an
   let opened;
   h.state.answerResponder = async policy => {
     opened = await policy.loadRecentPhoto?.();
+    opened?.confirm();
     return 'Может быть, режим экономии';
   };
   const question = await h.message({ from:firstSasha, text:'Помоги сыч разобраться с K4?' });
@@ -2247,6 +2297,7 @@ test('a same-topic question can open the sole recent own photo, then continue an
   let corrected;
   h.state.answerResponder = async policy => {
     corrected = await policy.loadRecentPhoto?.();
+    corrected?.confirm();
     return 'Подпись относится к датчику';
   };
   await h.message({ from:firstSasha, text:'Не об этом речь', reply_to_message:publicReply(h) });
@@ -2269,7 +2320,7 @@ test('if the first turn missed a photo, a correction can still inspect that phot
     await h.message({ from:firstSasha, text:'Сыч, почему индикатор мигает?' });
     const answer = publicReply(h);
     if (replace) await h.message({ from:firstSasha, photo:[{file_id:'a-different-subject'}] });
-    h.state.answerResponder = async policy => { await policy.loadRecentPhoto?.(); return 'Уточню'; };
+    h.state.answerResponder = async policy => { (await policy.loadRecentPhoto?.())?.confirm(); return 'Уточню'; };
     await h.message({ from:firstSasha, text:'Мимо', reply_to_message:answer });
     assert.deepEqual(h.state.files || [], replace ? [] : ['blinking']);
   }
@@ -2282,7 +2333,7 @@ test('a later pointer to the actual picture can recover a missed question throug
     const question = await h.message({from:firstSasha, text:'Что там за DELTA, сыч?'});
     const reply = publicReply(h);
     h.state.answerResponder = async policy => {
-      if (inspectOnCorrection) await policy.loadRecentPhoto?.();
+      if (inspectOnCorrection) (await policy.loadRecentPhoto?.())?.confirm();
       else policy.onClarification('О какой метке речь?');
       return 'Уточню';
     };

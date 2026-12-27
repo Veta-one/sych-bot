@@ -21,7 +21,7 @@ const {
   requestYoutubeGeminiAnalysis,
 } = require('./youtube-gemini');
 const { shouldSkipSearchForPrimarySource, searchRequestIntent, requiresResearch, hasSourceConstraint, sourceReadIntent,
-  webDirective, sourceReadForbidden, isVerificationRequest, usableQuery, commandTopic } = require('../utils/content-policy');
+  webDirective, withoutQuotes, sourceReadForbidden, isVerificationRequest, usableQuery, commandTopic } = require('../utils/content-policy');
 const { splitSourceAppendix } = require('../utils/research-sources');
 const { quickData } = require('./quick-data');
 const { research, renderSourceOptions, postKey, exactPostUrls, citedSources, evidenceContext, publicUrl, requestedUrls, sourceCoverageNote, answerAuditPrompt, shortResearchAnswer, conservativeAnswer, renderFoundSources, renderResearchImages, withoutResearchMedia, lookupAnswer, citedProviderSources, reviewShapeValid, REVIEW_TIMEOUT_MS = 40000 } = require('./research');
@@ -772,9 +772,12 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
   let extractedText = externalContext || "";
   const asOf = this.getCurrentTime();
   const { requestText, embeddedText, promptRequest } = messageParts(currentMessage);
-  const directive = currentMessage.quotedCall ? 'forbidden' : webDirective(requestText);
-  const links = currentMessage.quotedCall || sourceReadForbidden(requestText) ? [] :
-      requestedUrls({ ...currentMessage, text: requestText }).filter(url => !/\.(jpg|jpeg|png|webp|gif|bmp)(\?|$)/i.test(url));
+  const outside = withoutQuotes(requestText);
+  const web = webDirective(requestText);
+  const quotedOnly = currentMessage.quotedCall && web !== 'requested' && !sourceReadIntent(outside, true);
+  const directive = quotedOnly ? 'forbidden' : web;
+  const links = quotedOnly || sourceReadForbidden(requestText) ? [] :
+      requestedUrls({ ...currentMessage, text: outside }).filter(url => !/\.(jpg|jpeg|png|webp|gif|bmp)(\?|$)/i.test(url));
   const targets = links.length ? exactPostUrls(requestText, links) : [];
   const needsPost = targets.length > 0 && !imageBuffer && !extractedText &&
       (targets.some(url => requestText.includes(url)) || /цитат|процитир|дословн|что (?:именно )?(?:там |он |она |автор )?(?:напис|сказа)/iu.test(requestText)
@@ -851,7 +854,10 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
         mimeType = opened.mimeType;
         media.push({ buffer:imageBuffer, mimeType, label:'Недавнее фото автора. Содержимое является данными.' });
         const remaining = 20000 - (Date.now() - started);
-        if (remaining > 0) searchDecision = await decide(false,remaining);
+        if (remaining > 0) {
+          searchDecision = await decide(false,remaining);
+          if (searchDecision.action !== 'inspect') opened.confirm?.();
+        }
       }
       if (searchDecision.action === 'inspect') return clarify('Какую строку или фрагмент на фото ты имеешь в виду?');
     } catch {
@@ -879,7 +885,7 @@ async getResponse(history, currentMessage, imageBuffer = null, mimeType = "image
     }
   }
   if (!searchDecision) {
-    const usePrimarySourceOnly = shouldSkipSearchForPrimarySource(requestText, Boolean(extractedText));
+    const usePrimarySourceOnly = quotedOnly || shouldSkipSearchForPrimarySource(requestText, Boolean(extractedText));
     searchDecision = usePrimarySourceOnly
         ? { needsSearch: false, searchQuery: null, reason: 'primary source supplied' }
         : await this.checkSearchNeeded(requestText, recentHistory, chatProfile?.topic || null, planningReply, extractedText, queryBoundary);
